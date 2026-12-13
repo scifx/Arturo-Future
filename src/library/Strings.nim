@@ -21,35 +21,38 @@
 
 when not defined(WEB):
     import re except Regex
-    import nre except Regex, toSeq
+    import extras/nre except Regex, toSeq
 
-import std/editdistance, json, os
+    import extras/encodings
+
+import base64, std/editdistance, json, os, uri
 import sequtils, strutils, sugar
 import unicode, std/wordwrap, xmltree
 
 import helpers/charsets
+import helpers/objects
 import helpers/strings
+import helpers/url
 
-when defined(PARSERS):
+when not defined(WEB):
     import helpers/html as htmlHelper
     import helpers/xml as xmlHelper
 
 import vm/lib
 
-when not defined(WEB):
-    import vm/[eval, exec]
+import vm/[eval, exec]
 
 import vm/parse
 
-import vm/values/custom/[vrange]
+import vm/values/custom/[verror, vrange]
 
 #=======================================
 # Variables
 #=======================================
 
-when not defined(WEB):
-    var
-        templateStore = initTable[string,Translation]()
+var
+    templateStore = initTable[string,Translation]()
+    interpolatedStore = initTable[string,Translation]()
 
 #=======================================
 # Helpers
@@ -62,6 +65,24 @@ template replaceStrWith(str: var string, src: Value, dst: Value): untyped =
         str = str.replaceAll(src.s, dst.s)
     elif src.kind==Regex:
         str = str.replaceAll(src.rx, dst.s)
+
+proc evalInterpolated(code: string, scoped: bool): string =
+    # (each `|...|` is parsed & compiled just once - and,
+    # if it comes from scoped code, compiled as such)
+    let key = if scoped: "\0" & code else: code
+    var evaled = interpolatedStore.getOrDefault(key, nil)
+    if evaled.isNil or not evaled.isUpToDate():
+        let parsed = doParse(code, isFile=false)
+        if scoped: markAsScopedCode(parsed)
+        let (translation, canStore) = doEvalAndCheckSafety(parsed)
+        evaled = translation
+        if canStore: interpolatedStore[key] = evaled
+
+    let stop = SP
+    execUnscoped(evaled)
+    # (there may be nothing to pop, e.g. with `| |`)
+    if SP > stop: $(stack.pop())
+    else: ""
 
 #=======================================
 # Definitions
@@ -146,6 +167,110 @@ proc defineModule*(moduleName: string) =
                     InPlaced.s = InPlaced.s.capitalize()
                 else:
                     InPlaced.c = InPlaced.c.toUpper()
+                    commitInPlaceAny()
+
+    builtin "decode",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "decode given value (default: base-64)",
+        args        = {
+            "value" : {String,Literal, PathLiteral}
+        },
+        attrs       = {
+            "url"   : ({Logical},"decode URL based on RFC3986")
+        },
+        returns     = {String,Nothing},
+        example     = """
+            print decode "TnVtcXVhbSBmdWdpZW5zIHJlc3BleGVyaXM="
+            ; Numquam fugiens respexeris
+            ..........
+            print decode.url "http%3A%2F%2Ffoo+bar%2F"
+            ; http://foo bar/
+        """:
+            #=======================================================
+            if (hadAttr("url")):
+                if xKind in {Literal, PathLiteral}:
+                    ensureInPlaceAny()
+                    InPlaced.s = InPlaced.s.decodeUrl()
+                else:
+                    push(newString(x.s.decodeUrl()))
+            else:
+                if xKind in {Literal, PathLiteral}:
+                    ensureInPlaceAny()
+                    InPlaced.s = InPlaced.s.decode()
+                else:
+                    push(newString(x.s.decode()))
+
+    builtin "encode",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "encode given value (default: base-64)",
+        args        = {
+            "value" : {String,Literal, PathLiteral}
+        },
+        attrs       = {
+            "url"       : ({Logical},"encode URL based on RFC3986"),
+            "spaces"    : ({Logical},"also encode spaces"),
+            "slashes"   : ({Logical},"also encode slashes"),
+            "from"      : ({String},"source character encoding (default: CP1252)"),
+            "to"        : ({String},"target character encoding (default: UTF-8)")
+        },
+        returns     = {String,Nothing},
+        example     = """
+            print encode "Numquam fugiens respexeris"
+            ; TnVtcXVhbSBmdWdpZW5zIHJlc3BleGVyaXM=
+            ..........
+            print encode.url "http://foo bar/"
+            ; http%3A%2F%2Ffoo+bar%2F
+        """:
+            #=======================================================
+            if (hadAttr("url")):
+                let spaces = (hadAttr("spaces"))
+                let slashes = (hadAttr("slashes"))
+                if xKind in {Literal, PathLiteral}:
+                    ensureInPlaceAny()
+                    InPlaced.s = InPlaced.s.urlencode(encodeSpaces=spaces, encodeSlashes=slashes)
+                else:
+                    push(newString(x.s.urlencode(encodeSpaces=spaces, encodeSlashes=slashes)))
+
+            elif checkAttr("from"):
+                when not defined(WEB):
+                    var src = aFrom.s
+                    var dest = "UTF-8"
+                    if checkAttr("to"):
+                        dest = aTo.s
+
+                    if xKind in {Literal, PathLiteral}:
+                        ensureInPlaceAny()
+                        InPlaced.s = convert(InPlaced.s, srcEncoding=src, destEncoding=dest)
+                    else:
+                        push(newString(convert(x.s, srcEncoding=src, destEncoding=dest)))
+                else:
+                    if xKind==String:
+                        push(newString(x.s))
+
+            elif checkAttr("to"):
+                when not defined(WEB):
+                    var src = "CP1252"
+                    var dest = aTo.s
+
+                    if xKind in {Literal, PathLiteral}:
+                        ensureInPlaceAny()
+                        InPlaced.s = convert(InPlaced.s, srcEncoding=src, destEncoding=dest)
+                    else:
+                        push(newString(convert(x.s, srcEncoding=src, destEncoding=dest)))
+                else:
+                    if xKind==String:
+                        push(newString(x.s))
+
+            else:
+                if xKind in {Literal, PathLiteral}:
+                    ensureInPlaceAny()
+                    InPlaced.s = InPlaced.s.encode()
+                else:
+                    push(newString(x.s.encode()))
 
     builtin "escape",
         alias       = unaliased, 
@@ -243,6 +368,7 @@ proc defineModule*(moduleName: string) =
             var padding = " "
 
             if checkAttr("n"):
+                requireNormalInteger(aN)
                 count = aN.i
 
             if checkAttr("with"):
@@ -290,7 +416,7 @@ proc defineModule*(moduleName: string) =
             "lines" : ({Logical},"join with newlines as separator."),
             "words" : ({Logical},"join with spaces as separator")
         },
-        returns     = {String,Nothing},
+        returns     = {String,Binary,Nothing},
         example     = """
             arr: ["one" "two" "three"]
             print join arr
@@ -308,6 +434,9 @@ proc defineModule*(moduleName: string) =
             print join @["1 + 2 = " 1+2]
             ; 1 + 2 = 3
             ..........
+            print join @[to :binary [1 2] to :binary [3]]
+            ; 01 02 03
+            ..........
             join.with:'-' ["Hello" "world"]
             ; => "Hello-world"
             ..........
@@ -316,11 +445,11 @@ proc defineModule*(moduleName: string) =
             ..........
             ; This example uses the universal new line character
             ; If you need to use carriage return for some reason, use join.with: "\\r\\n" instead.
-            $> join.lines ["# Recipe", "", "1. Apple", "2. Banana"]
-            => # Recipe
-
-            1. Apple
-            2. Banana
+            print join.lines ["# Recipe" "" "1. Apple" "2. Banana"]
+            ; # Recipe
+            ;
+            ; 1. Apple
+            ; 2. Banana
         """:
             #=======================================================
             if (hadAttr("path")):
@@ -343,11 +472,23 @@ proc defineModule*(moduleName: string) =
                 else:
                     sep = ""
 
+                template joined(items: ValueArray): Value =
+                    if items.len > 0 and items.allIt(it.kind == Binary):
+                        # binaries are joined into a :binary
+                        var res: seq[byte]
+                        for i, item in items:
+                            if i > 0 and sep.len > 0:
+                                res.add(sep.toOpenArrayByte(0, sep.high))
+                            res.add(item.n)
+                        newBinary(res)
+                    else:
+                        newString(items.map(proc (v:Value):string = $(v)).join(sep))
+
                 if xKind in {Literal, PathLiteral}:
                     ensureInPlaceAny()
-                    SetInPlaceAny(newString(InPlaced.a.map(proc (v:Value):string = $(v)).join(sep)))
+                    SetInPlaceAny(joined(InPlaced.a))
                 else:
-                    push(newString(x.a.map(proc (v:Value):string = $(v)).join(sep)))
+                    push(joined(x.a))
 
     builtin "levenshtein",
         alias       = unaliased, 
@@ -409,142 +550,153 @@ proc defineModule*(moduleName: string) =
                     InPlaced.s = InPlaced.s.toLower()
                 else:
                     InPlaced.c = InPlaced.c.toLower()
+                    commitInPlaceAny()
 
-    # TODO(Strings\match) should work for Web builds as well
-    #  labels: library, web, bug
+    builtin "match",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "get matches within string, using given pattern or regular expression",
+        args        = {
+            "string": {String},
+            "regex" : {Regex, String, Char}
+        },
+        attrs       = {
+            "once"      : ({Logical},"get just the first match"),
+            "count"     : ({Logical},"just get number of matches"),
+            "capture"   : ({Logical},"get capture groups only"),
+            "named"     : ({Logical},"get named capture groups as a dictionary"),
+            "bounds"    : ({Logical},"get match bounds only"),
+            "in"        : ({Range},"get matches within given range"),
+            "full"      : ({Logical},"get results as an array of match results")
+        },
+        returns     = {Integer,Block,Dictionary},
+        example     = """
+        match "hello" "hello"                   ; => ["hello"]
+        match "x: 123, y: 456" {/[0-9]+/}       ; => ["123" "456"]
+        match "this is a string" {/[0-9]+/}     ; => []
+        ..........
+        match.once "x: 123, y: 456" {/[0-9]+/}      ; => ["123"]
+        ..........
+        match.count "some words" {/\w+/}        ; => 2
+        ..........
+        match.capture "abc" {/(.)/}             ; => ["a" "b" "c"]
 
-    # TODO(Strings\match) add support for Char values as the value-to-match
-    #  labels: library, enhancement
-    when not defined(WEB):
-        builtin "match",
-            alias       = unaliased, 
-            op          = opNop,
-            rule        = PrefixPrecedence,
-            description = "get matches within string, using given pattern or regular expression",
-            args        = {
-                "string": {String},
-                "regex" : {Regex, String, Char}
-            },
-            attrs       = {
-                "once"      : ({Logical},"get just the first match"),
-                "count"     : ({Logical},"just get number of matches"),
-                "capture"   : ({Logical},"get capture groups only"),
-                "named"     : ({Logical},"get named capture groups as a dictionary"),
-                "bounds"    : ({Logical},"get match bounds only"),
-                "in"        : ({Range},"get matches within given range"),
-                "full"      : ({Logical},"get results as an array of match results")
-            },
-            returns     = {Integer,Block,Dictionary},
-            example     = """
-            match "hello" "hello"                   ; => ["hello"]
-            match "x: 123, y: 456" {/[0-9]+/}       ; => ["123" "456"]
-            match "this is a string" {/[0-9]+/}     ; => []
-            ..........
-            match.once "x: 123, y: 456" {/[0-9]+/}      ; => ["123"]
-            ..........
-            match.count "some words" {/\w+/}        ; => 2
-            ..........
-            match.capture "abc" {/(.)/}             ; => ["a" "b" "c"]
+        match.capture "x: 123, y: 456 - z: 789, w: 012" 
+                      {/\w: (\d+), \w: (\d+)/}
+        ; => [["123" "456"] ["789" "012"]]
+        ..........
+        inspect match.capture.named "x: 123, y: 456 - z: 789, w: 012" 
+                                    {/\w: (?<numA>\d+), \w: (?<numB>\d+)/}
+        ;[ :block
+        ;    [ :dictionary
+        ;        numA  :		123 :string
+        ;        numB  :		456 :string
+        ;    ]
+        ;    [ :dictionary
+        ;        numA  :		789 :string
+        ;        numB  :		012 :string
+        ;    ]
+        ;]
+        ..........
+        match.bounds "hELlo wORLd" {/[A-Z]+/} 
+        ; => [1..2 7..9]
+        ..........
+        match.in:0..2 "hello" {/l/}             ; => ["l"]
+        """:
+            #=======================================================
+            let rgx : VRegex =
+                if yKind==Regex: y.rx
+                elif yKind==String: newRegex(y.s).rx
+                else: newRegex($(y.c)).rx
 
-            match.capture "x: 123, y: 456 - z: 789, w: 012" 
-                          {/\w: (\d+), \w: (\d+)/}
-            ; => [["123" "456"] ["789" "012"]]
-            ..........
-            inspect match.capture.named "x: 123, y: 456 - z: 789, w: 012" 
-                                        {/\w: (?<numA>\d+), \w: (?<numB>\d+)/}
-            ;[ :block
-            ;    [ :dictionary
-            ;        numA  :		123 :string
-            ;        numB  :		456 :string
-            ;    ]
-            ;    [ :dictionary
-            ;        numA  :		789 :string
-            ;        numB  :		012 :string
-            ;    ]
-            ;]
-            ..........
-            match.bounds "hELlo wORLd" {/[A-Z]+/} 
-            ; => [1..2 7..9]
-            ..........
-            match.in:0..2 "hello" {/l/}             ; => ["l"]
-            """:
-                #=======================================================
-                let rgx : VRegex =
-                    if yKind==Regex: y.rx
-                    elif yKind==String: newRegex(y.s).rx
-                    else: newRegex($(y.c)).rx
+            var iFrom = 0
+            var iTo = int.high
 
-                var iFrom = 0
-                var iTo = int.high
+            let doOnce = hadAttr("once")
+            let doCount = hadAttr("count")
+            let doCapture = hadAttr("capture")
+            let doNamed = hadAttr("named")
+            let doBounds = hadAttr("bounds")
+            let doFull = hadAttr("full")
 
-                let doOnce = hadAttr("once")
-                let doCount = hadAttr("count")
-                let doCapture = hadAttr("capture")
-                let doNamed = hadAttr("named")
-                let doBounds = hadAttr("bounds")
-                let doFull = hadAttr("full")
+            # match bounds are in bytes: return
+            # them as character indices instead
+            proc runeBounds(a, b: int): Value =
+                newRange(x.s.byteToRuneIndex(a), x.s.byteToRuneIndex(b+1)-1, 1, false, true, true)
 
-                if checkAttr("in"):
-                    iFrom = aIn.rng.start
-                    if iFrom < 0: 
-                        iFrom = 0
-                        
-                    iTo = aIn.rng.stop
-                    if iTo >= x.s.len: 
-                        iTo = x.s.len-1
+            if checkAttr("in"):
+                iFrom = aIn.rng.start
+                if iFrom < 0: 
+                    iFrom = 0
+                    
+                iTo = aIn.rng.stop
+                if iTo >= x.s.len: 
+                    iTo = x.s.len-1
 
-                if doCount:
-                    var cnt = 0
-                    for m in x.s.findIter(rgx, iFrom, iTo):
-                        cnt += 1
-                    push(newInteger(cnt))
+            if doCount:
+                var cnt = 0
+                for m in x.s.findIter(rgx, iFrom, iTo):
+                    cnt += 1
+                push(newInteger(cnt))
 
-                elif doFull:
-                    var matches, matchesBounds: ValueArray
-                    var captures, capturesBounds: ValueArray
+            elif doFull:
+                var matches, matchesBounds: ValueArray
+                var captures, capturesBounds: ValueArray
 
-                    for m in x.s.findIter(rgx, iFrom, iTo):
-                        matches.add(newString(m.match))
-                        let mBounds = m.matchBounds
-                        matchesBounds.add(newRange(mBounds.a, mBounds.b, 1, false, true, true))
+                for m in x.s.findIter(rgx, iFrom, iTo):
+                    matches.add(newString(m.match))
+                    let mBounds = m.matchBounds
+                    matchesBounds.add(runeBounds(mBounds.a, mBounds.b))
 
-                        let capts = (m.captures.toSeq).map((w) => w.get)
-                        captures.add(newStringBlock(capts))
-                        let cBounds = (m.captureBounds.toSeq).map((w) => newRange(w.get.a, w.get.b, 1, false, true, true))
-                        capturesBounds.add(newBlock(cBounds))
+                    # optional groups that didn't participate
+                    # in the match have no value: use `null`
+                    let capts = (m.captures.toSeq).map((w) => (if w.isSome: newString(w.get) else: VNULL))
+                    captures.add(newBlock(capts))
+                    let cBounds = (m.captureBounds.toSeq).map((w) => (if w.isSome: runeBounds(w.get.a, w.get.b) else: VNULL))
+                    capturesBounds.add(newBlock(cBounds))
 
-                        if doOnce: break
+                    if doOnce: break
 
-                    let fMatches = (matches.zip(matchesBounds)).map((w) => newBlock(w))
-                    let fCaptures = (captures.zip(capturesBounds)).map((w) => newBlock(w))
+                let fMatches = (matches.zip(matchesBounds)).map((w) => newBlock(w))
+                let fCaptures = (captures.zip(capturesBounds)).map((w) => newBlock(w))
 
-                    push(newDictionary({
-                        "matches":  newBlock(fMatches),
-                        "captures": newBlock(fCaptures)
-                    }.toOrderedTable))
+                push(newDictionary({
+                    "matches":  newBlock(fMatches),
+                    "captures": newBlock(fCaptures)
+                }.toOrderedTable))
 
-                else:
-                    var res: ValueArray
+            else:
+                var res: ValueArray
 
-                    for m in x.s.findIter(rgx, iFrom, iTo):
-                        if doCapture:
-                            if doNamed:
-                                res.add(newStringDictionary(m.captures.toTable))
+                for m in x.s.findIter(rgx, iFrom, iTo):
+                    if doCapture:
+                        if doNamed:
+                            when defined(WEB):
+                                # (in the order of the groups)
+                                var named = newDictionary()
+                                for (k, v) in m.captures.named:
+                                    named.d[k] = newString(v)
+                                res.add(named)
                             else:
-                                let captures = (m.captures.toSeq).map((w) => w.get)
-                                if captures.len > 1:
-                                    res.add(newStringBlock(captures))
-                                else:
-                                    res.add(newString(captures[0]))
-                        elif doBounds:
-                            let bounds = m.matchBounds
-                            res.add(newRange(bounds.a, bounds.b, 1, false, true, true))
+                                res.add(newStringDictionary(m.captures.toTable))
                         else:
-                            res.add(newString(m.match))
-                        
-                        if doOnce: break
+                            # optional groups that didn't participate
+                            # in the match have no value: use `null`
+                            let captures = (m.captures.toSeq).map((w) => (if w.isSome: newString(w.get) else: VNULL))
+                            if captures.len == 1:
+                                res.add(captures[0])
+                            else:
+                                res.add(newBlock(captures))
+                    elif doBounds:
+                        let bounds = m.matchBounds
+                        res.add(runeBounds(bounds.a, bounds.b))
+                    else:
+                        res.add(newString(m.match))
+                    
+                    if doOnce: break
 
-                    push(newBlock(res))
+                push(newBlock(res))
 
     builtin "outdent",
         alias       = unaliased, 
@@ -590,6 +742,7 @@ proc defineModule*(moduleName: string) =
             var padding = " "
 
             if checkAttr("n"):
+                requireNormalInteger(aN)
                 count = aN.i
 
             if checkAttr("with"):
@@ -624,10 +777,11 @@ proc defineModule*(moduleName: string) =
             a: "hello"
             pad 'a 10                     ; a: "     hello"
             ..........
-            pad.with:`0` to :string 123 5   
+            pad.with:'0' to :string 123 5
             ; => 00123
         """:
             #=======================================================
+            requireNormalInteger(y)
             var padding = ' '.Rune
             if checkAttr("with"):
                 padding = aWith.c
@@ -648,101 +802,108 @@ proc defineModule*(moduleName: string) =
                     ensureInPlaceAny()
                     InPlaced.s = unicode.align(InPlaced.s, y.i, padding=padding)
 
-    when not defined(WEB):
-        # TODO(Strings\render) function should also work for Web/JS builds
-        #  the lack of proper RegEx libraries could be handled by using the newly-added JS helper functions
-        #  labels: enhancement,library,web
+    builtin "render",
+        alias       = tilde, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "render template with |string| interpolation",
+        args        = {
+            "template"  : {String,Literal,PathLiteral}
+        },
+        attrs       = {
+            "once"      : ({Logical},"don't render recursively"),
+            "template"  : ({Logical},"render as a template")
+        },
+        returns     = {String,Nothing},
+        example     = """
+        x: 2
+        greeting: "hello"
+        print ~"|greeting|, your number is |x|"       ; hello, your number is 2
+        """:
+            #=======================================================
+            let recursive = not (hadAttr("once"))
+            let templated = (hadAttr("template"))
+            let scoped = xKind == String and x.scoped
+            var res: string
+            if xKind in {Literal,PathLiteral}:
+                ensureInPlaceAny()
+                res = InPlaced.s
+            else:
+                res = x.s
 
-        builtin "render",
-            alias       = tilde, 
-            op          = opNop,
-            rule        = PrefixPrecedence,
-            description = "render template with |string| interpolation",
-            args        = {
-                "template"  : {String,Literal,PathLiteral}
-            },
-            attrs       = {
-                "once"      : ({Logical},"don't render recursively"),
-                "template"  : ({Logical},"render as a template")
-            },
-            returns     = {String,Nothing},
-            example     = """
-            x: 2
-            greeting: "hello"
-            print ~"|greeting|, your number is |x|"       ; hello, your number is 2
-            """:
-                #=======================================================
-                let recursive = not (hadAttr("once"))
-                let templated = (hadAttr("template"))
-                var res: string
-                if xKind in {Literal,PathLiteral}:
-                    ensureInPlaceAny()
-                    res = InPlaced.s
-                else:
-                    res = x.s
-
-                let Interpolated    = nre.re"\|([^\|]+)\|"
-                let Embeddable      = re.re"(?s)(\<\|\|.*?\|\|\>)"
+            when not defined(WEB):
+                var Interpolated {.global.}: nre.Regex
+                var Embeddable {.global.}: re.Regex
 
                 if templated:
-                    var keepGoing = true
-                    if recursive: 
-                        keepGoing = res.contains(Embeddable)
+                    if Embeddable.isNil: Embeddable = re.re"(?s)(\<\|\|.*?\|\|\>)"
+                elif Interpolated.isNil:
+                    Interpolated = nre.re"\|([^\|]+)\|"
 
-                    while keepGoing:
-                        var evaled: Translation
+            if templated:
+                var keepGoing = true
+                if recursive: 
+                    keepGoing = (when defined(WEB): res.hasEmbeddable() else: res.contains(Embeddable))
 
-                        evaled = templateStore.getOrDefault(res, nil)
-                        if evaled.isNil:
-                            let initial = res
-                            # make necessary substitutions
-                            res = "««" & res.replace("<||=","<|| to :string ").multiReplace(
-                                ("||>","««"),
-                                ("<||","»»")
-                            ) & "»»"
+                while keepGoing:
+                    var evaled: Translation
 
-                            # parse string template
-                            evaled = doEval(doParse(res, isFile=false))
-                            templateStore[initial] = evaled
+                    let key = if scoped: "\0" & res else: res
+                    evaled = templateStore.getOrDefault(key, nil)
+                    if evaled.isNil or not evaled.isUpToDate():
+                        # make necessary substitutions
+                        res = "««" & res.replace("<||=","<|| to :string ").multiReplace(
+                            ("||>","««"),
+                            ("<||","»»")
+                        ) & "»»"
 
-                        # execute/reduce ('array') the resulting block
-                        let stop = SP
-                        execUnscoped(evaled)
-    
-                        let arr: ValueArray = sTopsFrom(stop)
-                        SP = stop
+                        # parse string template
+                        let parsed = doParse(res, isFile=false)
+                        if scoped: markAsScopedCode(parsed)
+                        let (translation, canStore) = doEvalAndCheckSafety(parsed)
+                        evaled = translation
+                        if canStore: templateStore[key] = evaled
 
-                        # and join the different strings
-                        res = ""
-                        for i, v in arr:
-                            if (not v.isNil) and v.kind==String:
-                                add(res, v.s)
+                    # execute/reduce ('array') the resulting block
+                    let stop = SP
+                    execUnscoped(evaled)
 
-                        # if recursive, check if there's still more embedded tags
-                        # otherwise, break out of the loop
-                        if recursive: keepGoing = res.contains(Embeddable)
-                        else: keepGoing = false
-                else:
-                    var keepGoing = true
-                    if recursive: 
-                        keepGoing = res.find(Interpolated).isSome
+                    let arr: ValueArray = sTopsFrom(stop)
+                    SP = stop
 
-                    while keepGoing:
+                    # and join the different strings
+                    res = ""
+                    for i, v in arr:
+                        if (not v.isNil) and v.kind==String:
+                            add(res, v.s)
+
+                    # if recursive, check if there's still more embedded tags
+                    # otherwise, break out of the loop
+                    if recursive: keepGoing = (when defined(WEB): res.hasEmbeddable() else: res.contains(Embeddable))
+                    else: keepGoing = false
+            else:
+                var keepGoing = true
+                if recursive: 
+                    keepGoing = (when defined(WEB): res.hasInterpolated() else: res.find(Interpolated).isSome)
+
+                while keepGoing:
+                    when defined(WEB):
+                        res = res.replaceInterpolated((code: string) => evalInterpolated(code, scoped))
+                    else:
                         res = res.replace(Interpolated, proc (match: RegexMatch): string =
-                                    execUnscoped(doParse(match.captures[0], isFile=false))
-                                    $(stack.pop())
+                                    evalInterpolated(match.captures[0], scoped)
                                 )
 
-                        # if recursive, check if there's still more embedded tags
-                        # otherwise, break out of the loop
-                        if recursive: keepGoing = res.find(Interpolated).isSome
-                        else: keepGoing = false
+                    # if recursive, check if there's still more embedded tags
+                    # otherwise, break out of the loop
+                    if recursive: keepGoing = (when defined(WEB): res.hasInterpolated() else: res.find(Interpolated).isSome)
+                    else: keepGoing = false
 
-                if xKind in {Literal,PathLiteral}:
-                    ensureInPlaceAny()
-                    SetInPlaceAny(newString(res))
-                else:
-                    push(newString(res))
+            if xKind in {Literal,PathLiteral}:
+                ensureInPlaceAny()
+                SetInPlaceAny(newString(res))
+            else:
+                push(newString(res))
 
     # TODO(Strings\replace) better implementation with more options needed
     #  Obviously, no need to overdo it here. But at least, we could add support for things like `.once`
@@ -865,6 +1026,8 @@ proc defineModule*(moduleName: string) =
             ; the green wolf flew over the lazy cat
         """:
             #=======================================================
+            for replacement in y.d.values:
+                requireValue(replacement, {String})
             let replacements = (toSeq(y.d.pairs)).map((w) => (w[0], w[1].s))
 
             if xKind==String:
@@ -903,6 +1066,7 @@ proc defineModule*(moduleName: string) =
             ; => "Lorem ipsum dolor sit amet,---"
         """: 
             #=======================================================
+            requireNormalInteger(y)
             var with = "..."
             if checkAttr("with"):
                 with = aWith.s
@@ -948,17 +1112,17 @@ proc defineModule*(moduleName: string) =
                 if (hadAttr("json")):
                     result = parseJson("\"" & s & "\"").getStr()
                 elif (hadAttr("xml")):
-                    when defined(PARSERS):
+                    when not defined(WEB):
                         result = unescapeXmlEntities(s)
                     else:
                         result = s
                 elif (hadAttr("html")):
-                    when defined(PARSERS):
+                    when not defined(WEB):
                         result = unescapeHtmlEntities(s)
                     else:
                         result = s
                 else:
-                    result = strutils.unescape(s, prefix="", suffix="")
+                    result = unescaped(s)
 
             if xKind in {Literal, PathLiteral}:
                 ensureInPlaceAny()
@@ -995,6 +1159,7 @@ proc defineModule*(moduleName: string) =
                     InPlaced.s = InPlaced.s.toUpper()
                 else:
                     InPlaced.c = InPlaced.c.toUpper()
+                    commitInPlaceAny()
 
     builtin "wordwrap",
         alias       = unaliased, 
@@ -1029,6 +1194,7 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             var cutoff = 80
             if checkAttr("at"):
+                requireNormalInteger(aAt)
                 cutoff = aAt.i
             
             if xKind in {Literal, PathLiteral}:
@@ -1107,55 +1273,51 @@ proc defineModule*(moduleName: string) =
                 if not broken:
                     push(VTRUE)
 
-    when not defined(WEB):
+    builtin "match?",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "check if string matches given regular expression",
+        args        = {
+            "string": {String},
+            "regex" : {Regex, String}
+        },
+        attrs       = {
+            "in"        : ({Range},"get matches within given range")
+        },
+        returns     = {Logical},
+        example     = """
+        match? "hello" {/l/}            ; => true
+        match? "hello" {/x/}            ; => false
 
-        # TODO(Strings\match?) should work for Web builds as well
-        #  labels: library, web, bug
-        builtin "match?",
-            alias       = unaliased, 
-            op          = opNop,
-            rule        = PrefixPrecedence,
-            description = "check if string matches given regular expression",
-            args        = {
-                "string": {String},
-                "regex" : {Regex, String}
-            },
-            attrs       = {
-                "in"        : ({Range},"get matches within given range")
-            },
-            returns     = {Logical},
-            example     = """
-            match? "hello" {/l/}            ; => true
-            match? "hello" {/x/}            ; => false
+        match? "hello" "l"              ; => true
+        ..........
+        match?.in:0..1 "hello" {/l/}        ; => false
+        match?.in:2..4 "hello" {/l/}        ; => true
+        """:
+            #=======================================================
+            let rgx : VRegex =
+                if yKind==Regex: y.rx
+                else: newRegex(y.s).rx
 
-            match? "hello" "l"              ; => true
-            ..........
-            match?.in:0..1 "hello" {/l/}        ; => false
-            match?.in:2..4 "hello" {/l/}        ; => true
-            """:
-                #=======================================================
-                let rgx : VRegex =
-                    if yKind==Regex: y.rx
-                    else: newRegex(y.s).rx
+            var iFrom = 0
+            var iTo = int.high
 
-                var iFrom = 0
-                var iTo = int.high
+            if checkAttr("in"):
+                iFrom = aIn.rng.start
+                if iFrom < 0: 
+                    iFrom = 0
+                    
+                iTo = aIn.rng.stop
+                if iTo >= x.s.len: 
+                    iTo = x.s.len-1
 
-                if checkAttr("in"):
-                    iFrom = aIn.rng.start
-                    if iFrom < 0: 
-                        iFrom = 0
-                        
-                    iTo = aIn.rng.stop
-                    if iTo >= x.s.len: 
-                        iTo = x.s.len-1
+            var matched = false
+            for m in x.s.findIter(rgx, iFrom, iTo):
+                matched = true
+                break
 
-                var matched = false
-                for m in x.s.findIter(rgx, iFrom, iTo):
-                    matched = true
-                    break
-
-                push newLogical(matched)
+            push newLogical(matched)
 
     builtin "numeric?",
         alias       = unaliased, 
@@ -1176,13 +1338,19 @@ proc defineModule*(moduleName: string) =
             numeric? "123xxy"           ; => false
         """:
             #=======================================================
-            var res: Value
-            if likely(xKind==String):
-                res = doParse(x.s.strip(leading=true,trailing=false,{'-'}), isFile=false)
-            else:
-                res = doParse($(x.c), isFile=false)
+            let str =
+                if likely(xKind==String): x.s.strip(leading=true,trailing=false,{'-'})
+                else: $(x.c)
 
-            push(newLogical(res.a.len==1 and res.a[0].kind in {Integer,Floating,Rational}))
+            let isNumeric =
+                try:
+                    let res = doParse(str, isFile=false)
+                    res.a.len==1 and res.a[0].kind in {Integer,Floating,Rational}
+                except VError:
+                    # not even valid code (e.g. an unmatched parenthesis)
+                    false
+
+            push(newLogical(isNumeric))
 
     builtin "prefix?",
         alias       = unaliased, 
@@ -1239,8 +1407,8 @@ proc defineModule*(moduleName: string) =
             elif yKind==Regex:
                 push(newLogical(x.s.endsWith(y.rx)))
             else:
-                let slen = x.s.runeLen()
-                push(newLogical(slen > 0 and x.s.runeAtPos(slen-1) == y.c))
+                # (just the last character)
+                push(newLogical(x.s.len > 0 and x.s.lastRune(x.s.high)[0] == y.c))
 
     builtin "upper?",
         alias       = unaliased, 

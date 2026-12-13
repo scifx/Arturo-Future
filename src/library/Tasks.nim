@@ -19,20 +19,18 @@
 # Libraries
 #=======================================
 
-# `asyncdispatch`/`osproc` unusable on JS; gate the whole module.
+# `asyncdispatch` unusable on JS; gate the whole module.
 when not defined(WEB):
     import asyncdispatch
-    import osproc
     import times
 
     import helpers/parallelism as ParallelismHelper
 
     import vm/values/custom/[vtask, verror]
 
-import vm/lib
-
 when not defined(WEB):
     import vm/errors
+    import vm/lib
 
 #=======================================
 # Definitions
@@ -40,19 +38,6 @@ when not defined(WEB):
 
 when not defined(WEB):
     template timeoutMsOf(v: Value): int = ParallelismHelper.timeoutMsOf(v)
-
-    proc cancelTask(tsk: Value) =
-        ## Move a `:task` value to the cancelled state and tear down its
-        ## underlying handle (subprocess or in-process producer's cancel hook).
-        ## Idempotent, calling on a non-pending task is a no-op.
-        if tsk.tsk.state != taskPending:
-            return
-        tsk.tsk.state = taskCancelled
-        if not tsk.tsk.process.isNil and tsk.tsk.process.running:
-            tsk.tsk.process.terminate()
-        if not tsk.tsk.cancelHandle.isNil:
-            try: tsk.tsk.cancelHandle()
-            except CatchableError: discard
 
 proc defineModule*(moduleName: string) =
     when not defined(WEB):
@@ -74,7 +59,7 @@ proc defineModule*(moduleName: string) =
                 "first"   : ({Logical},"wait for the first task in the given block to settle and return its result; the others are left running"),
                 "any"     : ({Integer},"wait for the first N tasks in the given block to settle and return their results in completion order"),
                 "cancel"  : ({Logical},"with `.first` or `.any`: cancel the remaining (still-pending) tasks once enough have settled"),
-                "timeout" : ({Integer,Quantity},"give up waiting after the given duration (ms by default; accepts time `:quantity` like `2:s`); returns an `:error` value on timeout")
+                "timeout" : ({Integer,Quantity},"give up waiting after the given duration (ms by default; accepts time `:quantity` like ``2`s``); returns an `:error` value on timeout")
             },
             returns     = {Any,Block},
             example     = """
@@ -94,7 +79,7 @@ proc defineModule*(moduleName: string) =
                     # block until each task settles, return values in input order
                     for t in x.a:
                         if unlikely(t.kind != Task):
-                            Error_OperationNotPermitted("`wait.all` expects a block of :task values")
+                            showWrongValueTypeError(currentBuiltinName, t, "", {Task})
                     var resolved: ValueArray = newSeq[Value](x.a.len)
                     let hasDeadline = checkAttr("timeout")
                     let deadline =
@@ -116,15 +101,13 @@ proc defineModule*(moduleName: string) =
                                 resolved[i] = VNULL
                             else:
                                 t.tsk.state = taskFailed
-                                resolved[i] =
-                                    if e of VError: newError(VError(e))
-                                    else:           newError(RuntimeErr, e.msg)
+                                resolved[i] = ParallelismHelper.newTaskError(e)
                     push newBlock(resolved)
                 elif (hadAttr("first")):
                     # first to settle wins (success or failure); `.cancel` aborts the rest
                     for t in x.a:
                         if unlikely(t.kind != Task):
-                            Error_OperationNotPermitted("`wait.first` expects a block of :task values")
+                            showWrongValueTypeError(currentBuiltinName, t, "", {Task})
                     let winner = newFuture[Value]("Tasks.waitFirst")
                     for t in x.a:
                         let cap = t
@@ -138,8 +121,7 @@ proc defineModule*(moduleName: string) =
                                         cap.tsk.state = taskFailed
                                         let err = fin.error
                                         winner.complete(
-                                            if err of VError: newError(VError(err))
-                                            else:             newError(RuntimeErr, err.msg)
+                                            ParallelismHelper.newTaskError(err)
                                         )
                                 else:
                                     if cap.tsk.state == taskPending:
@@ -157,18 +139,19 @@ proc defineModule*(moduleName: string) =
                     let killLosers = hadAttr("cancel")
                     for t in x.a:
                         if t.tsk.state == taskPending and killLosers:
-                            cancelTask(t)
+                            t.tsk.cancel()
                     push res
                 elif (checkAttr("any")):
                     # block until first N settle, return values in completion order
+                    requireNormalInteger(aAny)
                     let target = aAny.i
                     if target < 1:
-                        Error_OperationNotPermitted("`wait.any` count must be >= 1")
+                        Error_InvalidValue(currentBuiltinName, ".any:", Dumper(aAny), "a positive :integer")
                     if target > x.a.len:
-                        Error_OperationNotPermitted("`wait.any` count exceeds number of tasks")
+                        Error_InvalidValue(currentBuiltinName, ".any:", Dumper(aAny), "at most " & $(x.a.len) & " (the number of tasks)")
                     for t in x.a:
                         if unlikely(t.kind != Task):
-                            Error_OperationNotPermitted("`wait.any` expects a block of :task values")
+                            showWrongValueTypeError(currentBuiltinName, t, "", {Task})
                     var collected: ValueArray = @[]
                     let sentinel = newFuture[Value]("Tasks.waitAny")
                     for t in x.a:
@@ -187,9 +170,7 @@ proc defineModule*(moduleName: string) =
                                         # fibers carry the real kind+hint;
                                         # subprocess fall back to `RuntimeErr`.
                                         let err = fin.error
-                                        resolved =
-                                            if err of VError: newError(VError(err))
-                                            else:             newError(RuntimeErr, err.msg)
+                                        resolved = ParallelismHelper.newTaskError(err)
                                 else:
                                     if cap.tsk.state == taskPending:
                                         cap.tsk.state = taskDone
@@ -202,8 +183,10 @@ proc defineModule*(moduleName: string) =
                     let killLosers = hadAttr("cancel")
                     for t in x.a:
                         if t.tsk.state == taskPending and killLosers:
-                            cancelTask(t)
+                            t.tsk.cancel()
                     push newBlock(collected)
+                elif xKind == Block:
+                    Error_IncompatibleValueType(currentBuiltinName, valueKind(x), ":task - or a block of them, with `.all`, `.first` or `.any`")
                 elif x.tsk.state == taskCancelled:
                     push VNULL
                 else:
@@ -226,8 +209,7 @@ proc defineModule*(moduleName: string) =
                             else:
                                 x.tsk.state = taskFailed
                                 push (
-                                    if e of VError: newError(VError(e))
-                                    else:           newError(RuntimeErr, e.msg)
+                                    ParallelismHelper.newTaskError(e)
                                 )
 
         builtin "cancel",
@@ -250,7 +232,7 @@ proc defineModule*(moduleName: string) =
             cancel s          ; actually kills the child process
             """:
                 #=======================================================
-                cancelTask(x)
+                x.tsk.cancel()
 
         #----------------------------
         # Predicates

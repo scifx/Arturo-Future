@@ -17,3 +17,52 @@ false
 true
 [brand:Ford model:Mustang year:1967] [brand:Nissan model:Sunny year:1991] 
 [brand:Nissan model:Sunny year:1991] [brand:Ford model:Mustang year:1967] 
+ 1  2  3 
+ 1  2  3 
+ 1  2  3 
+ 1  2  3 
+99
+98
+33 33 
+10 20 30 
+6
+7
+77
+88
+5
+5
+:string
+99
+3
+2
+Song A
+Song B
+Song C
+0 Song A 
+1 Song B 
+2 Song C 
+SONG A SONG B SONG C 
+Song B 
+Song ASong BSong C
+x 1 
+y 2 
+color red 
+size 5 
+[name:Rex age:3 breed:lab]
+[name:Rex age:1 breed:lab toy:ball]
+[name:Rex age:3 breed:lab]
+true
+true
+[name:John born:1980 company:Acme]
+[name:Jane born:1970 company:Acme]
+true
+true
+true
+true true true false false false 
+false
+2
+a abc abcde 
+abcde abc a 
+true false true false true 
+1 -1 
+0.5 2.25 2.75 1180591620717411303424 

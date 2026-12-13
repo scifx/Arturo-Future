@@ -1,19 +1,23 @@
 hello
 
-══╡ Value Error ╞═════════════════════════════════════════════════════════════════════════════════════════ <script> ══
+══╡ Runtime Error ╞═════════════════════════════════════════════════ <script> ══
 
-  Not enough parameters
-  
+  Something went wrong during execution
+
   Cannot perform:
       print
   
-  Required: 
+  Not enough arguments:
+      0
+  
+  Expected:
       1
 
   ┃ File: tests/errors/runtime.NotEnoughArguments.1.art
-  ┃ Line: 3
+  ┃ Line: 2
   ┃ 
   ┃    1 ║  hello: "hello"
-  ┃    2 ║  print
-  ┃    3 ║► print "hello"
+  ┃    2 ║► print
+  ┃    3 ║  print "hello"
   ┃    4 ║  print 2
+

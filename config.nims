@@ -11,10 +11,21 @@
 #=======================================
 
 import os, strutils
+import std/compilesettings
 
 #=======================================
 # Helpers
 #=======================================
+
+proc configWebTimes() =
+    # Web builds are compiled with `--checks:off`, but then Nim's JS
+    # backend breaks `std/times` (int64 → enum/range conversions stay
+    # BigInts, e.g. in `fromEpochDay`). So we compile just that module 
+    # with its checks on: `extras/web/times` includes a copy of it
+    when defined(WEB):
+        mkDir(".cache" / "web")
+        cpFile(querySetting(libPath) / "pure" / "times.nim", ".cache" / "web" / "stdtimes.nim")
+        patchFile("stdlib", "times", projectDir() / "extras" / "web" / "times")
 
 proc configMimalloc() =
     let
@@ -25,9 +36,6 @@ proc configMimalloc() =
     --define:useMalloc 
     switch "define", mimallocStatic
     switch "define", mimallocIncludePath
-
-    if get("cc") in @["gcc", "clang", "icc", "icl"]:
-        --passC:"-ftls-model=initial-exec -fno-builtin-malloc"
 
     "stdlib".patchFile("malloc"):
         "src"/"extras"/"mimalloc"
@@ -58,8 +66,6 @@ proc configWebkit() =
         for version in webkitVersions:
             let ret = gorgeEx("pkg-config --exists webkit2gtk-" & version)
             if ret.exitCode == 0:
-                if version == "4.0" or version == "40":
-                    --define:"LEGACYUNIX"
                 return version
 
         if defined(freebsd):
@@ -69,9 +75,20 @@ proc configWebkit() =
 
     switch "define", "webkitVersion=" & getWebkitVersion()
 
-proc configSSL() =
-    if not defined(ssl):
+proc configFeatures() =
+    # in every native build
+    # (Web builds have their own)
+    if defined(WEB):
         return
+
+
+proc configSSL() =
+    # TLS: in every native build
+    # (Web builds go through the browser's)
+    if defined(WEB):
+        return
+
+    --define:ssl
 
     if defined(windows):
         --define:"noOpenSSLHacks"
@@ -82,24 +99,39 @@ proc configSSL() =
         --dynlibOverride:ssl
         --dynlibOverride:crypto
 
+    # TLS goes through the vendored mbedTLS (see extras/tls),
+    # with CA certificates embedded in the binary
+    --define:useOpenssl3
+    "stdlib".patchFile("ssl_certs"):
+        "src"/"extras"/"tls"/"ssl_certs"
+
+    if defined(gcc):
+        # Nim declares SSL_read & SSL_write twice, with a different type for
+        # the size: whichever one we use, gcc complains about the other
+        --passL:"-Wno-lto-type-mismatch"
+
 proc configPlatform() =
     if hostOS == "macosx":
-        # Headers
-        --passC:"-I/opt/homebrew/include"      # ARM64 Homebrew
-        --passC:"-I/usr/local/include"         # Intel Homebrew
-        --passC:"-I/opt/local/include"         # MacPorts
+        # Minimum macOS version (otherwise, it'd be the one of the SDK
+        # we build with): 11.0 on arm64 (the first one there), 10.13 on
+        # amd64 (the oldest one current Xcode versions can target)
+        let macosMin = (if defined(arm64): "11.0" else: "10.13")
+        switch "passC", "-mmacosx-version-min=" & macosMin
+        switch "passL", "-mmacosx-version-min=" & macosMin
 
-        # Library paths
-        --passL:"-L/opt/homebrew/lib"          # ARM64 Homebrew
-        --passL:"-L/usr/local/lib"             # Intel Homebrew
-        --passL:"-L/opt/local/lib"             # MacPorts
+        # Headers, library & runtime search paths: ARM64 Homebrew, 
+        # Intel Homebrew & MacPorts - whichever ones are there 
+        # (only for libraries we don't vendor, e.g. GMP for --gmp)
+        for prefix in ["/opt/homebrew", "/usr/local", "/opt/local"]:
+            if dirExists(prefix / "include"):
+                switch "passC", "-I" & prefix / "include"
+            if dirExists(prefix / "lib"):
+                switch "passL", "-L" & prefix / "lib"
 
-        # Runtime search paths
-        --passL:"-Wl,-rpath,/opt/homebrew/opt/mpfr/lib"
-        --passL:"-Wl,-rpath,/opt/homebrew/opt/gmp/lib"
-        --passL:"-Wl,-rpath,/usr/local/opt/mpfr/lib"
-        --passL:"-Wl,-rpath,/usr/local/opt/gmp/lib"
-        --passL:"-Wl,-rpath,/opt/local/lib"
+        for path in ["/opt/homebrew/opt/mpfr/lib", "/opt/homebrew/opt/gmp/lib",
+                     "/usr/local/opt/mpfr/lib", "/usr/local/opt/gmp/lib", "/opt/local/lib"]:
+            if dirExists(path):
+                switch "passL", "-Wl,-rpath," & path
 
         --passL:"-Wl,-headerpad_max_install_names"
 
@@ -107,12 +139,28 @@ proc configPlatform() =
         --passL:"-static-libstdc++ -static-libgcc -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic"
         --gcc.linkerexe:"g++"
 
+        # the main thread gets an 8MB stack, like on Linux & macOS
+        # (by default, it'd be just 2MB: way less room for recursion)
+        --passL:"-Wl,--stack,8388608"
+
     else:
         --passL:"-lm"
         --passL:"-pthread"
 
+    # code that's never called doesn't get linked: e.g. the parts
+    # of the vendored C libraries (SQLite, PCRE, mbedTLS...) we don't use
+    # (on macOS, it's just the linker; elsewhere, every function gets
+    # a section of its own too, so that the linker can drop it
+    # - but for Windows/amd64: MinGW's GCC drops nothing there - & the
+    # sections of their own only make the symbol table way bigger)
+    if hostOS == "macosx":
+        --passL:"-Wl,-dead_strip"
+    elif not (defined(windows) and defined(amd64)):
+        --passC:"-ffunction-sections -fdata-sections"
+        --passL:"-Wl,--gc-sections"
+
 #=======================================
-# Main 
+# Main
 #=======================================
 
 proc main() =
@@ -154,8 +202,10 @@ proc main() =
     # extra configuration
     #--------------------------
     configMimalloc()
+    configWebTimes()
     configWebkit()
     configPCRE()
+    configFeatures()
     configSSL()
     configPlatform()
 

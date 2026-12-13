@@ -22,9 +22,6 @@ when not defined(WEB):
 else:
     import jsffi
 
-when defined(PROFILE):
-    import nimprof
-
 when defined(BUNDLE):
     import os
 
@@ -32,8 +29,9 @@ when not defined(WEB):
     import helpers/terminal
 
 when not defined(WEB) and not defined(BUNDLE):
-    import parseopt, re
+    import os, parseopt, re, sequtils, strutils
     import vm/[bytecode, env, errors, version]
+    import helpers/[bcode, io]
 
 import vm/vm
 
@@ -88,7 +86,6 @@ Arguments:
         usually with an .art extension
 
 Commands:
-""" & (when not defined(MINI): """
     -p, --package               
             list                            List all available packages
             remote                          List all available remote packages
@@ -96,24 +93,27 @@ Commands:
             uninstall <package> [version]   Uninstall given local package
             update                          Update all local packages
 
-""" else: "") & """
     -e, --evaluate                          Evaluate given code string
 
+    -c, --compile                           Compile script and write bytecode
+    -x, --execute                           Execute script from bytecode
+
+    -b, --bundle                            Bundle script as an executable
+            --as <name>                     Rename executable to...
+            --implicit[:<names>]            Include, used or not: built-ins or
+                                            modules - or everything, if empty
+
     -r, --repl                              Show repl / interactive console
-    
+    -u, --update                            Update Arturo to its latest version
+
     -h, --help                              Show this help screen
     -v, --version                           Show current version
 
 Options:
-    --no-color                              Mute all colors from output
+    --colorless                             Mute all colors from output
+    --no-color                              (alias, still works) Mute all colors from output
     --locale <file>                         Load keyword aliases from a translation file
-
-Experimental:
-    -c, --compile                           Compile script and write bytecode
-    -x, --execute                           Execute script from bytecode
-
-    -b, --bundle                            Bundle file as an executable
-        --as <name>                         Rename executable to...
+    --rogue                                 Don't show any warnings
 """
     #=======================================
     # Templates
@@ -143,41 +143,40 @@ Experimental:
                 .replacef(re"(\n            [\w]+(?:\s[\w<>]+)?)",bold(whiteColor) & "$1" & resetColor())
 
     proc packagerMode(command: string, args: seq[string]) =
-        when not defined(MINI):
-            VerbosePackager = true
-            CmdlinePackager = true
-            case command:
-                of "list":
-                    guard(args.len != 0): Error_ExtraneousParameter(command, args[0])
-                    run(proc()=
-                        packageListLocal()
-                    )
-                of "remote":
-                    guard(args.len != 0): Error_ExtraneousParameter(command, args[0])
-                    run(proc()=
-                        packageListRemote()
-                    )
-                of "install":
-                    guard(args.len == 0): Error_NotEnoughParameters(command)
-                    guard(args.len > 2): Error_ExtraneousParameter(command, args[2])
-                    run(proc()=
-                        packageInstall(args[0], (if args.len==2: args[1] else: ""))
-                    )
-                of "uninstall":
-                    guard(args.len == 0): Error_NotEnoughParameters(command)
-                    guard(args.len > 2): Error_ExtraneousParameter(command, args[2])
-                    run(proc()=
-                        packageUninstall(args[0], (if args.len==2: args[1] else: ""))
-                    )
-                of "update":
-                    guard(args.len != 0): Error_ExtraneousParameter(command, args[1])
-                    run(proc()=
-                        packageUpdateAll()
-                    )
-                of "":
-                    guard(true): Error_NoPackageCommand()
-                else:
-                    guard(true): Error_UnrecognizedPackageCommand(command)
+        VerbosePackager = true
+        CmdlinePackager = true
+        case command:
+            of "list":
+                guard(args.len != 0): Error_ExtraneousParameter(command, args[0])
+                run(proc()=
+                    packageListLocal()
+                )
+            of "remote":
+                guard(args.len != 0): Error_ExtraneousParameter(command, args[0])
+                run(proc()=
+                    packageListRemote()
+                )
+            of "install":
+                guard(args.len == 0): Error_NotEnoughParameters(command)
+                guard(args.len > 2): Error_ExtraneousParameter(command, args[2])
+                run(proc()=
+                    packageInstall(args[0], (if args.len==2: args[1] else: ""))
+                )
+            of "uninstall":
+                guard(args.len == 0): Error_NotEnoughParameters(command)
+                guard(args.len > 2): Error_ExtraneousParameter(command, args[2])
+                run(proc()=
+                    packageUninstall(args[0], (if args.len==2: args[1] else: ""))
+                )
+            of "update":
+                guard(args.len != 0): Error_ExtraneousParameter(command, args[1])
+                run(proc()=
+                    packageUpdateAll()
+                )
+            of "":
+                guard(true): Error_NoPackageCommand()
+            else:
+                guard(true): Error_UnrecognizedPackageCommand(command)
 
 #=======================================
 # Main entry
@@ -195,7 +194,10 @@ when isMainModule and not defined(WEB):
         var runConsole  = static readFile("src/scripts/console.art")
         var runUpdate   = static readFile("src/scripts/update.art")
         var muted: bool = not isColorFriendlyTerminal()
+        var mutedErrors: bool = not isColorFriendlyTerminal(toStderr=true)
         var bundleName: string = ""
+        var bundleImplicit: seq[string] = @[]
+        var bundleEverything: bool = false
 
         var unrecognizedOption = ""
 
@@ -218,10 +220,7 @@ when isMainModule and not defined(WEB):
                             action = evalCode
                             code = runUpdate
                         of "p", "package":
-                            when not defined(MINI):
-                                action = packagerMode
-                            else:
-                                unrecognizedOption = token.key
+                            action = packagerMode
                             #break
                         of "h","help":
                             action = showHelp
@@ -229,10 +228,14 @@ when isMainModule and not defined(WEB):
                             action = showVersion
                         
                         # options
-                        of "no-color":
+                        of "colorless",
+                           "no-color":      # (old name: still works, just not shown)
                             muted = true
+                            mutedErrors = true
+                        of "rogue":
+                            NoWarnings = true
 
-                        # experimental
+                        # bytecode & bundling
                         of "c","compile":
                             action = writeBcode
                         of "x","execute":
@@ -241,6 +244,18 @@ when isMainModule and not defined(WEB):
                             action = generateBundle
                         of "as":
                             bundleName = token.val
+                            # `--as <name>` (not just `--as:<name>`)
+                            if bundleName == "":
+                                token.next()
+                                if token.kind == cmdArgument:
+                                    bundleName = token.key
+                        of "implicit":
+                            # `--implicit`: everything
+                            # `--implicit:shuffle,Strings`: just those
+                            if token.val == "":
+                                bundleEverything = true
+                            else:
+                                bundleImplicit &= token.val.split({',', ' '}).filterIt(it != "")
                         of "locale":
                             if token.val != "":
                                 CmdlineLocalePath = token.val
@@ -256,6 +271,7 @@ when isMainModule and not defined(WEB):
         arguments = token.remainingArgs()
 
         setColors(muted = muted)
+        NoErrorColors = mutedErrors
 
         if action == noAction:
             if code == "":
@@ -270,29 +286,31 @@ when isMainModule and not defined(WEB):
         case action:
             of execFile, evalCode:
 
-                when defined(BENCHMARK):
-                    benchmark "doParse / doEval":
-                        discard run(code, arguments, action==execFile)
-                else:
-                    discard run(code, arguments, action==execFile)
+                discard run(code, arguments, action==execFile)
                     
             of writeBcode:
                 var target = code & ".bcode"
 
                 let evaled = newBytecode(run(code, arguments, isFile=true, doExecute=false))
-                let dataS = codify(newBlock(evaled.trans.constants), unwrapped=true, safeStrings=true)
+                var dataS: string
+                run(proc () = dataS = serializeConstants(evaled.trans.constants))
                 let codeS = evaled.trans.instructions
 
-                discard writeBytecode(dataS, codeS, target, compressed=true)
+                if not writeBytecode(dataS, codeS, target, compressed=true):
+                    Error_CannotWriteBytecode(target, lastFileError())
 
             of readBcode:
-                let filename = code
-                let bcode = readBytecode(code)
-                let parsed = doParse(bcode[0], isFile=false).a[0]
-                runBytecode(Translation(constants: parsed.a, instructions: bcode[1]), filename, arguments)
+                let filename = if code.endsWith(".bcode"): code[0..^7] else: code
+                if not fileExists(code):
+                    Error_ScriptNotExists(code)
+                var dataS: string
+                var codeS: seq[byte]
+                if not readBytecode(code, dataS, codeS):
+                    Error_InvalidBytecode(code)
+                runBytecode(Translation(constants: deserializeConstants(dataS), instructions: codeS), filename, arguments)
             
             of generateBundle:
-                generateBundle(code, bundleName)
+                generateBundle(code, bundleName, bundleImplicit, bundleEverything)
 
             of packagerMode:
                 packagerMode(code, arguments)
@@ -303,10 +321,18 @@ when isMainModule and not defined(WEB):
                 echo ArturoVersionText
             of noAction:
                 discard
+
+        # exit explicitly (as `exit` does), so that whatever
+        # still runs at exit (e.g. pending event handlers)
+        # finds the VM intact
+        quit(QuitSuccess)
     else:
         arguments = commandLineParams()
+        NoColors = not isColorFriendlyTerminal()
+        NoErrorColors = not isColorFriendlyTerminal(toStderr=true)
         var bundleMain = static BundleMain
         discard run(bundleMain, arguments, isFile=false)#, withData=portable)
+        quit(QuitSuccess)
 else:
     proc main*(txt: cstring, params: JsObject = jsUndefined): JsObject {.exportc:"A$", varargs.}=
         var str = $(txt)

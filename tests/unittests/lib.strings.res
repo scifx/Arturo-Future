@@ -58,6 +58,7 @@
 
 >> render
 [+] passed!
+[+] passed!
 
 >> replace
 [+] passed!
@@ -78,7 +79,13 @@
 >> translate
 [+] passed!
 
+>> regular expressions - non-ASCII
+[+] passed!
+
 >> truncate
+[+] passed!
+
+>> unescape
 [+] passed!
 
 >> truncate.preserve
@@ -95,3 +102,17 @@
 
 >> wordwrap.at
 [+] passed!
+
+>> match.bounds - non-ASCII
+[+] passed!
+[+] passed!
+
+>> truncate - non-ASCII
+[+] passed!
+
+>> numeric?
+true true true true true 
+false false false false 
+true
+false false false false false false 
+false

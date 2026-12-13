@@ -10,9 +10,11 @@
 # Libraries
 #=======================================
 
-import algorithm, parseutils, sequtils, strformat, strutils, sugar, tables, times, unicode
+import algorithm, math, parseutils, sequtils, strformat, strutils, sugar, tables, times, unicode
 
-when defined(GMP):
+when defined(WEB):
+    import helpers/jsbignums
+else:
     import helpers/bignums
 
 import helpers/iteratorstate
@@ -44,10 +46,15 @@ proc parseFL(s: string): float =
         raise newException(ValueError, "invalid float: " & s)
 
 template throwCannotConvert(): untyped =
-    Error_CannotConvert(dumped(y), $(y.kind), (if x.tpKind==UserType: x.tid else: $(x.t)))
+    if x.tpKind==UserType and getType(x).isNil:
+        Error_UsingUndefinedType(x.tid)
+    Error_CannotConvert(dumped(y), (if x.tpKind==UserType: x.tid else: $(x.t)), "Conversion between these types is not supported")
 
 template throwConversionFailed(hnt: string = ""): untyped =
-    Error_ConversionFailed(dumped(y), $(y.kind), (if x.tpKind==UserType: x.tid else: $(x.t)), hnt)
+    Error_CannotConvert(dumped(y), (if x.tpKind==UserType: x.tid else: $(x.t)), hnt)
+
+const
+    InvalidCodePoint = "Make sure the value is a valid Unicode code point: from 0 to 0x10FFFF (but not from 0xD800 to 0xDFFF)."
 
 #=======================================
 # Methods
@@ -87,15 +94,22 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
 
             of Integer:
                 case tp:
-                    of Logical: return newLogical(y.i!=0)
-                    of Floating: return newFloating(float(y.i))
+                    of Logical:
+                        if y.iKind==BigInteger:
+                            when defined(WEB): return newLogical(not (y.bi == 0))
+                            else: return newLogical(not isZero(y.bi))
+                        return newLogical(y.i!=0)
+                    of Floating: return newFloating(asFloat(y))
                     of Rational: 
                         if y.iKind == NormalInteger:
                             return newRational(y.i)
                         else:
-                            when defined(GMP):
+                            when not defined(WEB):
                                 return newRational(y.bi)
-                    of Char: return newChar(toUTF8(Rune(y.i)))
+                    of Char:
+                        if y.iKind==BigInteger or y.i < 0 or y.i > 0x10FFFF or y.i in 0xD800..0xDFFF:
+                            throwConversionFailed(InvalidCodePoint)
+                        return newChar(toUTF8(Rune(y.i)))
                     of String:
                         if y.iKind==NormalInteger:
                             if (not aFormat.isNil):
@@ -108,25 +122,48 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                             else:
                                 return newString($(y.i))
                         else:
-                            when defined(GMP):
+                            when not defined(WEB):
                                 return newString($(y.bi))
+                            else:
+                                return newString(toString(y.bi))
                     of Quantity:
                         return newQuantity(y, @[])
                     of Date:
+                        if y.iKind==BigInteger:
+                            throwConversionFailed("Make sure the timestamp fits in 64 bits.")
                         return newDate(local(fromUnix(y.i)))
                     of Binary:
                         if y.iKind==NormalInteger:
                             return newBinary(numberToBinary(y.i))
                         else:
                             throwConversionFailed("Cannot convert big integer values to binary.")
+                    of Pointer:
+                        when not defined(WEB):
+                            if y.iKind==NormalInteger and y.i != 0:
+                                return newPointer(cast[pointer](y.i))
+                            else:
+                                throwConversionFailed("Only non-zero integers can be used as addresses.")
+                        else:
+                            throwCannotConvert()
                     else: throwCannotConvert()
 
             of Floating:
                 case tp:
                     of Logical: return newLogical(y.f!=0.0)
-                    of Integer: return newInteger(int(y.f))
+                    of Integer:
+                        if classify(y.f) in {fcNan, fcInf, fcNegInf}:
+                            throwConversionFailed("Make sure the value is a finite number (not NaN or infinity).")
+                        let truncated = trunc(y.f)
+                        if truncated >= -9.223372036854775808e18 and truncated < 9.223372036854775808e18:
+                            return newInteger(int(truncated))
+                        # (beyond 64 bits: a big integer)
+                        return newInteger(formatFloat(truncated, ffDecimal, 0).strip(leading=false, chars={'.'}))
                     of Rational: return newRational(y.f)
-                    of Char: return newChar(chr(int(y.f)))
+                    of Char:
+                        let code = trunc(y.f)
+                        if not (code >= 0.0 and code <= 1114111.0) or (code >= 55296.0 and code <= 57343.0):
+                            throwConversionFailed(InvalidCodePoint)
+                        return newChar(toUTF8(Rune(int(code))))
                     of String:
                         if (not aFormat.isNil):
                             try:
@@ -193,7 +230,9 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                 else: throwCannotConvert()
 
             of Type:
-                if tp==String: return newString(($(y.t)).toLowerAscii())
+                if tp==String:
+                    if y.tpKind==BuiltinType: return newString(($(y.t)).toLowerAscii())
+                    else: return newString(y.tid)
                 else: throwCannotConvert()
 
             of Char:
@@ -201,7 +240,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                     of Integer: return newInteger(ord(y.c))
                     of Floating: return newFloating(float(ord(y.c)))
                     of String: return newString($(y.c))
-                    of Binary: return newBinary(@[byte(ord(y.c))])
+                    of Binary: return newBinary(($(y.c)).mapIt(byte(ord(it))))
                     else: throwCannotConvert()
 
             of String:
@@ -227,7 +266,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                         except ValueError:
                             throwConversionFailed("Make sure the string contains a valid/parseable SemVer-compatible value; see also: <https://semver.org/>.")
                     of Type:
-                        return newType(y.s)
+                        return newType(y.s, currentTypeScope())
                     of Char:
                         if y.s.runeLen() == 1:
                             return newChar(y.s)
@@ -247,7 +286,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                         try:
                             return newSymbol(y.s)
                         except ValueError:
-                            throwConversionFailed("Make sure the string contains one of the supported symbols; see also: <https://github.com/arturo-lang/arturo/blob/564d547378d3897c1853e5466dd1b202f583245a/src/vm/values/custom/vsymbol.nim#L21-L124>.")
+                            throwConversionFailed("Make sure the string contains one of the supported symbols; see also: <https://github.com/arturo-lang/arturo/blob/master/src/vm/values/custom/vsymbol.nim>.")
                     of ErrorKind:
                         return newErrorKind(y.s)
                     of Regex:
@@ -263,7 +302,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                         try:
                             return newColor(y.s)
                         except CatchableError:
-                            throwConversionFailed("Make sure the string contains a parseable color value, either an RGB/A hex value or a valid color name; see also: <https://github.com/arturo-lang/arturo/blob/564d547378d3897c1853e5466dd1b202f583245a/src/vm/values/custom/vcolor.nim#L615-L1191>.")
+                            throwConversionFailed("Make sure the string contains a parseable color value, either an RGB/A hex value or a valid color name; see also: <https://github.com/arturo-lang/arturo/blob/master/src/vm/values/custom/vcolor.nim>.")
                     of Date:
                         var dateFormat = "yyyy-MM-dd'T'HH:mm:sszzz"
                         if (not aFormat.isNil):
@@ -360,7 +399,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
 
                             let arr: ValueArray = sTopsFrom(stop)
                             SP = stop
-                            if (let xProto = getType(x.tid); not xProto.isNil):
+                            if (let xProto = getType(x); not xProto.isNil):
                                 return generateNewObject(xProto, arr)
                             else:
                                 Error_UsingUndefinedType(x.tid)
@@ -403,6 +442,9 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                                 return newColor(HSVtoRGB((y.a[0].i, y.a[1].f, y.a[2].f, y.a[3].f)))
                         else:
                             requireValueBlock(y, {Integer})
+                            for item in y.a:
+                                if item.iKind != NormalInteger or item.i notin 0..255:
+                                    throwConversionFailed("Make sure the color's components are from 0 to 255.")
                             if y.a.len==3:
                                 return newColor((y.a[0].i, y.a[1].i, y.a[2].i, 255))
                             elif y.a.len==4:
@@ -413,7 +455,10 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                         for item in y.a:
                             requireValue(item, {Integer, Floating})
                             if item.kind==Integer:
-                                res &= numberToBinary(item.i)
+                                # one item = one byte
+                                if unlikely(not (item.iKind == NormalInteger and item.i in 0..255)):
+                                    Error_InvalidByte(codify(item))
+                                res.add(byte(item.i))
                             else:
                                 res &= numberToBinary(item.f)
 
@@ -439,7 +484,7 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                         return newString($(y))
                     of Object:
                         if x.tpKind==UserType:
-                            if (let xProto = getType(x.tid); not xProto.isNil):
+                            if (let xProto = getType(x); not xProto.isNil):
                                 return generateNewObject(xProto, y.d)
                             else:
                                 Error_UsingUndefinedType(x.tid)
@@ -457,7 +502,12 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                     of String:
                         if y.magic.fetch(ToStringM):
                             mgk(@[y])
-                            return stack.pop()
+                            let res = stack.pop()
+                            if res.kind == String:
+                                return res
+                            elif res.kind != Object:
+                                return newString($(res))
+                            return newString($(y))
                         else:
                             return newString($(y))
                     of Integer:
@@ -633,7 +683,8 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                 case tp:
                     of String:
                         return newString($(split(y.n.map((c) => chr(c)), [])).join)
-
+                    of Block:
+                        return newBlock(y.n.mapIt(newInteger(int(it))))
                     else:
                         throwCannotConvert()
             of Function,
@@ -644,5 +695,6 @@ proc convertedValueToType*(x, y: Value, tp: ValueKind, aFormat:Value = nil): Val
                Task,
                Event,
                Channel,
+               Pointer,
                Nothing,
                Any: throwCannotConvert()

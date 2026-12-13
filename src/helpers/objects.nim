@@ -15,7 +15,8 @@ import std/sequtils, strutils, sugar, tables
 import vm/values/[value, comparison]
 import vm/values/custom/[vsymbol]
 
-import vm/[exec, errors]
+import vm/[exec, errors, opcodes, stack]
+import vm/values/printable
 
 #=======================================
 # Constants
@@ -188,7 +189,7 @@ func objectSize*(vd: ValueDict): int =
             result += 1
 
 func generatedConstructor*(params: ValueArray): Value {.inline.} =
-    if params.len > 0 and params.all((x) => x.kind in {Word, Literal, String, Type}):
+    if params.len > 0 and params.all((x) => x.kind in {Word, Literal, String, Type} or isTypeSpec(x)):
         let constructorBody = newBlock()
         for val in params:
             if val.kind in {Word, Literal, String}:
@@ -200,6 +201,64 @@ func generatedConstructor*(params: ValueArray): Value {.inline.} =
         return newMethodFromDefinition(params, constructorBody)
     
     return nil
+
+func mentionsSuper*(blk: Value): bool =
+    for item in blk.a:
+        if item.kind in {Word, Label} and item.s == SuperRef: return true
+        if item.kind in {Block, Inline} and mentionsSuper(item): return true
+    false
+
+proc generatedDerivedConstructor*(parentConstructor: Value, params: ValueArray): Value =
+    ## constructor for a derived type defined with just its fields
+    ## (e.g. `define :dog is :animal [breed]`): it takes the parent's
+    ## parameters first - with their types - doing what the parent's
+    ## constructor does, and then its own fields
+    ## (just like a C struct extending another one)
+    if (let own = generatedConstructor(params); own.isNil or parentConstructor.isNil):
+        return own
+
+    # the parent's parameters - & types - as they were defined
+    # (we find the types in the checks generated for them)
+    var types = initTable[string,ValueArray]()
+    let body {.cursor.} = parentConstructor.mmain.a
+    let ensureW = newWord("ensure")
+    var i = 0
+    while i + 1 < body.len and body[i] == ensureW and body[i+1].kind == Block and not body[i+1].data.isNil:
+        let info {.cursor.} = body[i+1].data.a
+        types[info[1].a[info[2].i].s] = info[3..^1]
+        i += 2
+
+    # the parent's constructor code goes right in
+    # (or, if it calls its own parent, it's called as `super`)
+    let callsSuper = mentionsSuper(parentConstructor.mmain)
+    let constructorBody =
+        if callsSuper: newBlock(@[newWord(SuperRef)])
+        else: newBlock(body[i..^1])
+
+    var allParams: ValueArray
+    for p in parentConstructor.mparams:
+        if p != ThisRef:
+            allParams.add(newWord(p))
+            allParams.add(types.getOrDefault(p, @[]))
+            if callsSuper: constructorBody.a.add(newWord(p))
+
+    # & then its own fields
+    # (except for the ones the parent already has)
+    var j = 0
+    while j < params.len:
+        let isNew = params[j].s notin parentConstructor.mparams
+        if isNew:
+            allParams.add(params[j])
+            constructorBody.a.add(@[
+                newPathLabel(@[newWord(ThisRef), newWord(params[j].s)]),
+                newWord(params[j].s)
+            ])
+        j += 1
+        while j < params.len and (params[j].kind == Type or isTypeSpec(params[j])):
+            if isNew: allParams.add(params[j])
+            j += 1
+
+    newMethodFromDefinition(allParams, constructorBody)
 
 func generatedCompare*(key: Value): Value {.inline.} =
     let compareBody = newBlock(@[
@@ -213,35 +272,88 @@ func generatedCompare*(key: Value): Value {.inline.} =
 proc getFieldTable*(defs: ValueDict): ValueDict {.inline.} =
     result = newOrderedTable[string,Value]()
 
-    if (let constructorMethod = defs.getOrDefault($ConstructorM, nil); not constructorMethod.isNil):
-        for p in constructorMethod.params:
+    if (let constructorMethod = defs.getOrDefault($ConstructorM, nil); not constructorMethod.isNil and constructorMethod.kind == Method):
+        for p in constructorMethod.mparams:
             if p != "this":
                 result[p] = newType(Any)
 
         let ensureW = newWord("ensure")
-        var i = 1
-        while i < constructorMethod.main.a.len - 1:
-            if (let ensureBlock = constructorMethod.main.a[i+1]; constructorMethod.main.a[i] == ensureW and ensureBlock.kind == Block):
+        var i = 0
+        while i < constructorMethod.mmain.a.len - 1:
+            if (let ensureBlock = constructorMethod.mmain.a[i+1]; constructorMethod.mmain.a[i] == ensureW and ensureBlock.kind == Block):
                 let lastElement = ensureBlock.a[^1]
                 if lastElement.kind == Word:
-                    if ensureBlock.a[^2].kind == Type:
+                    if ensureBlock.a[^2].kind == Type or isTypeSpec(ensureBlock.a[^2]):
                         result[lastElement.s] = ensureBlock.a[^2]
                 elif lastElement.kind == Block:
                     let sublastElement = lastElement.a[^1]
                     if sublastElement.kind == Word and lastElement.a[^2].kind == Type:
                         result[sublastElement.s] = newBlock(lastElement.a.filter((x) => x.kind == Type))
-            i += 2
+                i += 2
+            else:
+                i += 1
+
+proc markAsScopedCode*(blk: Value) =
+    ## Mark given block - and the ones in it - as scoped code:
+    ## it won't see the variables of whoever calls it
+    ## (nor will the code in its strings: e.g. `~"|x|"`, `do "x"`)
+    if blk.isNil or blk.kind notin {Block, Inline}: return
+    blk.scoped = true
+    blk.cachedTrans = nil
+    for item in blk.a:
+        if item.kind in {Block, Inline}:
+            markAsScopedCode(item)
+        elif item.kind == String:
+            item.scoped = true
+
+iterator codeIn(blk: Value): Value =
+    ## Everything in given block - and the ones in it
+    var pending = @[blk]
+    while pending.len > 0:
+        let current = pending.pop()
+        for item in (if current.kind in {Block, Inline}: current.a else: current.p):
+            if item.kind in {Block, Inline, Path, PathLabel, PathLiteral}:
+                pending.add(item)
+            else:
+                yield item
+
+proc moduleTypeScope*(blk: Value, current: uint32): uint32 =
+    ## The scope for the types of the module with given body:
+    ## whatever it defines - or imports - is just for itself
+    if blk.typeScope != 0: return blk.typeScope
+
+    var hasTypes = false
+    var types: ValueArray
+    for item in codeIn(blk):
+        if item.kind == Word and item.s in ["define", "import"]:
+            hasTypes = true
+        elif item.kind == Type and item.tpKind == UserType:
+            types.add(item)
+
+    let parent = (if types.len > 0: types[0].tscope else: current)
+    if not hasTypes: return parent
+
+    result = newTypeScope(parent)
+    blk.typeScope = result
+    for tp in types:
+        if tp.tscope == parent: tp.tscope = result
+
+proc scopeMethods*(definitions: ValueDict) =
+    ## The methods of a module - or a custom type - are scoped code
+    for v in definitions.values:
+        if v.kind == Method:
+            markAsScopedCode(v.mmain)
 
 proc injectThis*(fun: Value) {.inline.} =
-    if fun.params.len < 1 or fun.params[0] != ThisRef:
-        fun.params.insert(ThisRef)
-        fun.arity += 1
+    if fun.mparams.len < 1 or fun.mparams[0] != ThisRef:
+        fun.mparams.insert(ThisRef)
+        fun.marity += 1
 
 proc uninjectingThis*(fun: Value): Value {.inline.} =
     result = copyValue(fun)
-    if result.params.len >= 1 and result.params[0] == ThisRef:
-        result.params.delete(0..0)
-        result.arity -= 1
+    if result.mparams.len >= 1 and result.mparams[0] == ThisRef:
+        result.mparams.delete(0..0)
+        result.marity -= 1
 
 proc injectingSuper*(fun: Value, super: Value): Value {.inline.} =
     result = copyValue(fun)
@@ -250,7 +362,7 @@ proc injectingSuper*(fun: Value, super: Value): Value {.inline.} =
         newLabel(SuperRef), newWord("function"), newBlock(super.mparams.map((w)=>newWord(w))), super.mmain
     ]
 
-    result.main.a.insert(injection)
+    result.mmain.a.insert(injection)
 
 proc generateNewObject*(pr: Prototype, values: ValueArray | ValueDict): Value =
     # create basic object
@@ -285,3 +397,51 @@ proc generateNewObject*(pr: Prototype, values: ValueArray | ValueDict): Value =
 
     # embed magic methods as well
     result.magic = magicMethods
+
+proc methodAsFunction*(meth: Value, obj: Value): Value =
+    ## Given method of `obj`, as a function: calling it is the very
+    ## same as calling the method (with `this` set to `obj`)
+    var args =
+        if not meth.info.isNil and meth.info.args.len > 0: meth.info.args
+        else: {"": {Nothing}}.toOrderedTable
+    # (its options too: e.g. for the warnings about
+    # attributes that aren't among them)
+    var attrs =
+        if not meth.info.isNil: meth.info.attrs
+        else: initOrderedTable[string,(ValueSpec,string)]()
+    newBuiltin(
+        "", "", 0, meth.marity - 1, args,
+        attrs,
+        {Any}, "", opNop,
+        proc () =
+            push(obj)
+            execMethod(meth)
+    )
+
+proc methodsAsFunctions*(obj: Value, all: bool): ValueDict =
+    ## The (public - or `all`) methods of given object, as
+    ## functions that can be called by their name alone
+    result = newOrderedTable[string,Value]()
+    for k,v in obj.o.pairs:
+        if v.kind == Method and (all or v.mpublic):
+            let fun = methodAsFunction(v, obj)
+            # its documentation comes along too
+            if not v.info.isNil:
+                fun.info.descr = v.info.descr
+                fun.info.attrs = v.info.attrs
+                if v.info.returns.len > 0:
+                    fun.info.returns = v.info.returns
+                when not defined(WEB):
+                    fun.info.example = v.info.example
+            result[k] = fun
+
+proc objectItems*(obj: Value): ValueArray =
+    ## The items of an object: whatever its `block` magic
+    ## method gives back, if it has one - otherwise, its fields
+    if obj.magic.fetch(ToBlockM):
+        mgk(@[obj])
+        let res = stack.pop()
+        if res.kind notin {Block,Inline}:
+            Error_CannotConvert(dumped(obj), "block", "The object's `block` magic method has to return a :block")
+        return res.a
+    obj.o.flattenedObject()

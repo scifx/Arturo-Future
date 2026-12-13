@@ -33,9 +33,10 @@ mode = ScriptMode.Silent
 include ".config/utils/flags.nims"
 
 include ".config/arch.nims"
-include ".config/buildmode.nims"
+include ".config/features.nims"
 include ".config/devtools.nims"
 include ".config/who.nims"
+include ".config/pgo.nims"
 
 #=======================================
 # Constants
@@ -56,14 +57,12 @@ let
 #=======================================
 
 type BuildConfig = tuple
-    binary, version, bundle: string
-    shouldCompress, shouldInstall, shouldLog, generateBundle, isDeveloper: bool
-
-func webVersion(config: BuildConfig): bool
+    binary, bundle: string
+    web, ui, musl, shouldCompress, shouldInstall, shouldLog, generateBundle, isDeveloper, withPGO: bool
 
 func backend(config: BuildConfig): string =
     result = "c"
-    if config.webVersion:
+    if config.web:
         return "js"
 
 func silentCompilation(config: BuildConfig): bool =
@@ -72,19 +71,25 @@ func silentCompilation(config: BuildConfig): bool =
     ## But for developers, it's useful to have a detailed log.
     not (config.isDeveloper or config.shouldLog)
 
-func webVersion(config: BuildConfig): bool =
-    config.version == "@web"
+func kind(config: BuildConfig): string =
+    if config.web: "web"
+    elif config.ui: "native, with UI"
+    elif config.musl: "native, static (musl)"
+    else: "native"
 
 func buildConfig(): BuildConfig =
     (
         binary:             "bin/arturo".toExe,
-        version:            "@full",
         bundle:             "",
+        web:                false,
+        ui:                 false,
+        musl:               false,
         shouldCompress:     true,
         shouldInstall:      false,
         shouldLog:          false,
         generateBundle:     false,
         isDeveloper:        false,
+        withPGO:            false,
     )
 
 #=======================================
@@ -126,16 +131,8 @@ proc recompressJS*(jsFile: string, config: BuildConfig) =
 
     jsFile.writeFile js
 
-proc miniBuild*() =
-    # all the necessary "modes" for mini builds
-    miniBuildConfig()
-
-    # plus, shrinking + the MINI flag
-    if hostOS=="freebsd" or hostOS=="openbsd" or hostOS=="netbsd":
-        --verbosity:3
-
 proc postProcess(config: BuildConfig) =
-    if ((not config.shouldCompress) or (not config.webVersion)) and (hostOS != "macosx"):
+    if ((not config.shouldCompress) or (not config.web)) and (hostOS != "macosx"):
         return
 
     section "Post-processing"
@@ -161,7 +158,7 @@ proc postProcess(config: BuildConfig) =
                 if changeResult.exitCode == QuitSuccess:
                     log fmt"  changed {libPath} -> @rpath/{libName}"
 
-    if config.shouldCompress and config.webVersion:
+    if config.shouldCompress and config.web:
 
         log "compressing javascript..."
         let minBin = config.binary.replace(".js",".min.js")
@@ -186,10 +183,7 @@ proc compile*(config: BuildConfig, showFooter: bool = false): int
 
     result = QuitSuccess
 
-    if "windows" == hostOS:
-        if config.isDeveloper and not flags.contains("NOWEBVIEW"):
-            discard gorgeEx "src\\extras\\webview\\deps\\build.bat"
-            #discard gorgeEx "src\\extras\\webview\\deps\\build-new.bat"
+    flags.add getEnv("ARTURO_EXTRA").splitWhitespace()
 
     let
         params = flags.join(" ")
@@ -205,18 +199,7 @@ proc installAll*(config: BuildConfig, targetFile: string) =
 
     # Helper functions
 
-    proc copy(file: string, source: string, target: string) =
-        cpFile source.joinPath(file), target.joinPath(file)
-
     # Methods
-
-    proc copyWebView() =
-        let 
-            sourcePath = "src\\extras\\webview\\deps\\dlls\\x64\\"
-            targetPath = "bin"
-        log "copying webview..."
-        "webview.dll".copy(sourcePath, targetPath)
-        "WebView2Loader.dll".copy(sourcePath, targetPath)
 
     proc copyArturo(config: BuildConfig, targetFile: string) =
         log "copying files..."
@@ -232,7 +215,7 @@ proc installAll*(config: BuildConfig, targetFile: string) =
 
         section "Installation"
 
-        if config.webVersion:
+        if config.web:
             log "Web builds can't be installed, please don't use --install"
 
         verifyDirectories()
@@ -240,8 +223,6 @@ proc installAll*(config: BuildConfig, targetFile: string) =
 
         if hostOS != "windows":
             giveBinaryPermission(targetFile)
-        else:
-            copyWebView()
 
         log fmt"deployed to: {targetDir}"
 
@@ -258,7 +239,7 @@ proc showBuildInfo*(config: BuildConfig) =
     else:
         section "Compilation"
     log fmt"version: {version} @ {revision}"
-    log fmt"config: {config.version}"
+    log fmt"config: {config.kind}"
 
     if not config.silentCompilation:
         log fmt"flags: {params}"
@@ -287,6 +268,26 @@ proc buildArturo*(config: BuildConfig, targetFile: string) =
         if (let cd = config.compile(showFooter=true); cd != 0):
             panic "Compilation failed. Please try again with --log and report it.", cd
 
+    proc tryOptimizedCompilation(config: BuildConfig) =
+        ## Profile-guided build: instrumented build,
+        ## training run, then the final build
+        let baseLen = flags.len
+
+        log "building instrumented binary (" & (if pgoUsesClang: "clang" else: "gcc") & ")..."
+        pgoCleanUp()
+        flags.add pgoFlags(generate=true)
+        config.tryCompilation()
+
+        log "training..."
+        pgoTrain(config.binary)
+        unless pgoMergeProfile():
+            panic "Could not collect any profile data. Please try again without --pgo and report it."
+
+        log "building optimized binary..."
+        flags.setLen(baseLen)
+        flags.add pgoFlags(generate=false)
+        config.tryCompilation()
+
     proc main() =
         showHeader "install"
 
@@ -297,7 +298,10 @@ proc buildArturo*(config: BuildConfig, targetFile: string) =
             setBundlemodeUp()
 
         config.showInfo()
-        config.tryCompilation()
+        if config.withPGO:
+            config.tryOptimizedCompilation()
+        else:
+            config.tryCompilation()
         config.postProcess()
 
         if config.shouldInstall:
@@ -409,35 +413,49 @@ cliInstance.defaultCommand = "build"
 let 
     args = cliInstance.args
 
+
+proc useNanbox(config: BuildConfig, disabled: bool): bool =
+    ## NaN-boxed values: for every 64-bit native build,
+    ## unless asked not to (--no-nanbox, or -d:NONANBOX
+    ## through ARTURO_EXTRA)
+    not disabled and
+        not config.web and
+        targetCPU in ["amd64", "arm64"] and
+        not getEnv("ARTURO_EXTRA").contains("NONANBOX")
+
 cmd build, "[default] Build arturo and optionally install the executable":
     ## build:
     ##     Provides a cross-compilation for the Arturo's binary.
     ##
     ##     --arch -a: $hostCPU          chooses the target CPU
-    ##          [amd64, arm, arm64, i386, x86]
+    ##          [amd64, arm64]
     ##     --as: arturo                 changes the name of the binary
-    ##     --mode -m: full              chooses the target Build Version
-    ##          [full, mini, web]
     ##     --os: $hostOS                chooses the target OS
-    ##          [freebsd, linux, openbsd, mac, macos, macosx, netbsd, win, windows]
+    ##          [freebsd, linux, mac, macos, macosx, win, windows]
     ##     --profiler -p: none          defines which profiler use
-    ##          [default, mem, native, none, profile]
+    ##          [native, none]
     ##     --who: none                  defines who is compiling the code
     ##          [dev, user]
+    ##     --web -w                     builds for the Web (JavaScript)
+    ##     --ui                         with UI (webview, dialogs, clipboard)
+    ##     --musl                       fully static, with musl (no FFI) - on e.g. Alpine
     ##     --debug -d                   enables debugging
+    ##     --gmp                        links to the system's GMP & MPFR (instead
+    ##                                  of the bundled PocketBignum)
     ##     --install -i                 installs the final binary
     ##     --log -l                     shows compilation logs
+    ##     --no-nanbox                  no NaN-boxed values (they're the default
+    ##                                  for 64-bit native builds)
+    ##     --pgo                        profile-guided optimization (slower build, faster binary)
     ##     --raw                        disables compression
     ##     --release                    enable release config mode
     ##     --help
 
     let
-        availableCPUs = @["amd-64", "x64", "x86-64", "arm-64", "i386", "x86",
-                          "x86-32", "arm", "arm-32"]
-        availableOSes = @["freebsd", "openbsd", "netbsd", "linux", "mac",
+        availableCPUs = @["amd-64", "x64", "x86-64", "arm-64"]
+        availableOSes = @["freebsd", "linux", "mac",
                           "macos", "macosx", "win", "windows",]
-        availableBuilds = @["full", "mini", "web"]
-        availableProfilers = @["default", "mem", "native", "profile"]
+        availableProfilers = @["native"]
 
     var config = buildConfig()
 
@@ -449,45 +467,53 @@ cmd build, "[default] Build arturo and optionally install the executable":
         let
             amd64 = availableCPUs[0..2]
             arm64 = [availableCPUs[3]]
-            x86 = availableCPUs[4..6]
-            arm32 = availableCPUs[7..8]
 
         >> amd64: amd64Config()
         >> arm64: arm64Config()
-        >> x86:   arm64Config()
-        >> arm32: arm32Config()
 
-    match args.getOptionValue("mode", short="m", default="full", into=availableBuilds):
-        >> ["full"]:
-            fullBuildConfig()
-        >> ["mini"]:
-            miniBuildConfig()
-            config.version = "@mini"
-            miniBuild()
-        >> ["web"]:
-            config.binary     = config.binary.replace(".exe", "") & ".js"
-            config.version    = "@web"
-            webBuildConfig()
-            miniBuild()
+    config.web = args.hasFlag("web", "w")
+    config.ui = args.hasFlag("ui")
+    config.musl = args.hasFlag("musl")
+
+    if args.getOptionValue("mode", short="m", default="") != "":
+        quit "--mode is no more: builds are native by default, " &
+             "with --ui for UI (formerly: full), or --web (formerly: web)", QuitFailure
+
+    if config.web and config.ui:
+        quit "--web & --ui cannot be combined", QuitFailure
+
+    if config.web:
+        config.binary = config.binary.replace(".exe", "") & ".js"
+        webConfig()
+
+    if config.ui:
+        uiConfig()
+
+    if config.musl:
+        if config.web or config.ui or hostOS != "linux":
+            quit "--musl is for Linux builds without UI (& on a musl-based system, e.g. Alpine)", QuitFailure
+        muslConfig()
+
+    # FFI: everywhere, but in Web & musl (fully static) builds,
+    # where there are no shared libraries to load
+    if not (config.web or config.musl):
+        ffiConfig()
 
     match args.getOptionValue("os", default=hostOS, into=availableOSes):
         let
-            bsd = availableOSes[0..2]
-            linux = [availableOSes[3]]
-            macos = availableOSes[4..6]
-            windows = availableOSes[7..8]
+            freebsd = [availableOSes[0]]
+            linux = [availableOSes[1]]
+            macos = availableOSes[2..4]
+            windows = availableOSes[5..6]
 
-        >> bsd:     discard
+        >> freebsd: discard
         >> linux:   discard
         >> macos:   discard
         >> windows: discard
 
     match args.getOptionValue("profiler", default="none", short="p",
                               into=availableProfilers):
-        >> ["default"]: profilerConfig()
-        >> ["mem"]:     memProfileConfig()
         >> ["native"]:  nativeProfileConfig()
-        >> ["profile"]: profileConfig()
 
     match args.getOptionValue("who", default="", into= @["user", "dev"]):
         >> ["user"]:
@@ -517,6 +543,18 @@ cmd build, "[default] Build arturo and optionally install the executable":
     if args.hasFlag("release"):
         releaseConfig()
 
+    if useNanbox(config, args.hasFlag("no-nanbox")):
+        --define:NANBOX
+
+    if args.hasFlag("gmp"):
+        --define:GMP
+
+    if args.hasFlag("pgo"):
+        if config.web:
+            warn "--pgo has no effect on web builds"
+        else:
+            config.withPGO = true
+
     config.buildArturo(targetDir/config.binary)
 
 cmd package, "Package arturo app and build executable":
@@ -524,12 +562,12 @@ cmd package, "Package arturo app and build executable":
     ##     Compiles packages into executables.
     ##
     ##     --arch: $hostCPU             chooses the target CPU
-    ##          [amd64, arm, arm64, i386, x86]
+    ##          [amd64, arm64]
     ##     --debug -d                   enables debugging
+    ##     --gmp                        links to the system's GMP & MPFR
     ##     --help
 
-    const availableCPUs = @["amd-64", "x64", "x86-64", "arm-64", "i386", "x86",
-                          "x86-32", "arm", "arm-32"]
+    const availableCPUs = @["amd-64", "x64", "x86-64", "arm-64"]
 
     var config = buildConfig()
     config.binary = args.getPositionalArg(2)
@@ -540,17 +578,19 @@ cmd package, "Package arturo app and build executable":
         let
             amd64 = availableCPUs[0..2]
             arm64 = [availableCPUs[3]]
-            x86 = availableCPUs[4..6]
-            arm32 = availableCPUs[7..8]
 
         >> amd64: amd64Config()
         >> arm64: arm64Config()
-        >> x86:   arm64Config()
-        >> arm32: arm32Config()
 
     if args.hasFlag("debug", "d"):
         config.shouldCompress = false
         debugConfig()
+
+    if useNanbox(config, args.hasFlag("no-nanbox")):
+        --define:NANBOX
+
+    if args.hasFlag("gmp"):
+        --define:GMP
 
     config.buildPackage()
 
@@ -560,7 +600,6 @@ cmd docs, "Build the internal documentation":
     ##
     ##     --help
 
-    --define:DOCGEN
     buildDocs()
 
 cmd test, "Run test suite":

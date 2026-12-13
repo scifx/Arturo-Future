@@ -19,12 +19,10 @@
 # Libraries
 #=======================================
 
-import hashes, sugar, tables
+import hashes, tables
 
-import vm/[ast, bytecode, errors, values/value]
+import vm/[ast, bytecode, errors, globals, values/value]
 import vm/values/custom/[vbinary, vlogical]
-
-import vm/profiler
 
 #=======================================
 # Types
@@ -43,22 +41,18 @@ type
 #=======================================
 
 var
-    StoredTranslations : Table[Hash, seq[TranslationCacheEntry]]
+    StoredTranslations : Table[Hash, Translation]
+    InlinedCanStore    : bool
 
 #=======================================
 # Helpers
 #=======================================
 
-func sameCachedValue(x: Value, y: Value): bool
 
 func indexOfValue(a: ValueArray, item: Value): int {.inline.}=
     result = 0
     for i in items(a):
-        if item.kind in {Inline, Block, Dictionary, Object, Path, PathLabel, PathLiteral} or
-           i.kind in {Inline, Block, Dictionary, Object, Path, PathLabel, PathLiteral}:
-            if sameCachedValue(item, i): return
-        else:
-            if consideredEqual(item, i): return
+        if (item.kind notin {Block, Inline} or item.ln == i.ln) and consideredEqual(item, i): return
         inc(result)
     result = -1
 
@@ -102,77 +96,18 @@ template addReplaceOpWithIndex(instructions: var VBinary, oper: OpCode, num: unt
         instructions.addByte(byte(num))
 
 proc cleanChildren(node: Node): seq[Node] =
-    result = collect:
-        for subnode in node.children:
-            if subnode.kind != NewlineNode:
-                subnode
-
-func sameCachedValue(x: Value, y: Value): bool =
-    if x.isNil or y.isNil:
-        return x.isNil and y.isNil
-    if x.kind != y.kind:
-        return false
-
-    case x.kind:
-        of Path, PathLabel, PathLiteral:
-            if x.p.len != y.p.len:
-                return false
-            for i in 0..x.p.high:
-                if not sameCachedValue(x.p[i], y.p[i]):
-                    return false
-            return true
-        of Inline, Block:
-            if x.a.len != y.a.len:
-                return false
-            for i in 0..x.a.high:
-                if not sameCachedValue(x.a[i], y.a[i]):
-                    return false
-            return sameCachedValue(x.data, y.data)
-        of Dictionary:
-            if x.d.len != y.d.len:
-                return false
-            for k, v in x.d.pairs:
-                if not y.d.hasKey(k):
-                    return false
-                if not sameCachedValue(v, y.d[k]):
-                    return false
-            return true
-        of Object:
-            if x.proto != y.proto or x.o.len != y.o.len:
-                return false
-            for k, v in x.o.pairs:
-                if not y.o.hasKey(k):
-                    return false
-                if not sameCachedValue(v, y.o[k]):
-                    return false
-            return true
-        else:
-            return consideredEqual(x, y)
-
-proc getStoredTranslation(root: Value, vhash: Hash, isDictionary: bool, isFunctionBlock: bool, omitNewlines: bool): Translation =
-    for entry in StoredTranslations.getOrDefault(vhash, @[]):
-        if entry.isDictionary == isDictionary and
-           entry.isFunctionBlock == isFunctionBlock and
-           entry.omitNewlines == omitNewlines and
-           sameCachedValue(entry.root, root):
-            return entry.translation
-
-proc storeTranslation(root: Value, vhash: Hash, isDictionary: bool, isFunctionBlock: bool, omitNewlines: bool, translation: Translation) =
-    var bucket = StoredTranslations.getOrDefault(vhash, @[])
-    bucket.add TranslationCacheEntry(
-        root: copyValue(root),
-        isDictionary: isDictionary,
-        isFunctionBlock: isFunctionBlock,
-        omitNewlines: omitNewlines,
-        translation: translation
-    )
-    StoredTranslations[vhash] = bucket
+    result = node.children
 
 proc addConst(consts: var ValueArray, instructions: var VBinary, v: Value, op: OpCode, hasShortcut: static bool=true) {.inline.} =
     var indx = consts.indexOfValue(v)
     if indx == -1:
         let newv = v
-        newv.readonly = true
+        # objects (& dictionaries) are never literals: when one
+        # ends up here (e.g. `this` for a method call, or a value
+        # from an evaluated `@[...]`), it's the value itself
+        # - so, marking it would make it be copied on assignment
+        if newv.kind notin {Object, Dictionary, Store}:
+            newv.readonly = true
         consts.add(newv)
         indx = consts.len-1
 
@@ -182,7 +117,9 @@ proc addConstAndGetIndex(consts: var ValueArray, instructions: var VBinary, v: V
     result = consts.indexOfValue(v)
     if result == -1:
         let newv = v
-        newv.readonly = true
+        # (objects & dictionaries: see above)
+        if newv.kind notin {Object, Dictionary, Store}:
+            newv.readonly = true
         consts.add(newv)
         result = consts.len-1
 
@@ -197,7 +134,6 @@ proc addVariableLoad(consts: var ValueArray, instructions: var VBinary, nd: Node
         indx = consts.len-1
 
     if indx == previousStore and nd.parent.kind != VariableStore:
-        hookOptimProfiler("opStorl")
 
         if indx <= 13:
             instructions[previousStorePos-1] = (byte(opStorl)-0x0E) + byte(indx)
@@ -205,6 +141,8 @@ proc addVariableLoad(consts: var ValueArray, instructions: var VBinary, nd: Node
             instructions[previousStorePos-2] = byte(opStorl)
         else:
             instructions[previousStorePos-3] = byte(opStorlX)
+    elif unlikely(ScopedCode):
+        instructions.addOpWithNumber(opLoadS, indx, hasShortcut=false)
     else:
         instructions.addOpWithNumber(opLoad, indx, hasShortcut=true)
 
@@ -334,7 +272,7 @@ template optimizeConditional(
                 stringify(special.op)
             else:
                 "conditional"
-        Error_NotEnoughArguments(builtinName, requiredChildren)
+        Error_NotEnoughArguments(builtinName, cleanedChildren.len, requiredChildren)
 
     let left {.cursor.} = cleanedChildren[0]
     let right {.cursor.} = cleanedChildren[1]
@@ -350,11 +288,11 @@ template optimizeConditional(
             canWeOptimize = right.kind == ConstantValue and right.value.kind == Block
 
     if canWeOptimize:
-        let (rightNode,_) = generateAst(right.value, reuseArities=true)
+        let (rightNode, rightCanStore) = generateAst(right.value, reuseArities=true)
 
         when withLoop:
             var leftIt: VBinary
-            let (leftNode,_) = generateAst(left.value, reuseArities=true)
+            let (leftNode, leftCanStore) = generateAst(left.value, reuseArities=true)
 
         let stillProceed =
             when withLoop:
@@ -363,18 +301,21 @@ template optimizeConditional(
                 true
 
         if stillProceed:
+            InlinedCanStore = InlinedCanStore and rightCanStore
+            when withLoop:
+                InlinedCanStore = InlinedCanStore and leftCanStore
 
             when withLoop:
                 # separately ast+evaluate right child block     
-                evaluateBlock(leftNode, consts, leftIt)
+                evaluateBlock(leftNode, consts, leftIt, omitNewlines=omitNewlines)
                 it.add(leftIt)
             else:
                 # inline-evaluate left child
-                evaluateBlock(Node(kind:RootNode, children: @[left]), consts, it)
+                evaluateBlock(Node(kind:RootNode, children: @[left]), consts, it, omitNewlines=omitNewlines)
 
             # separately ast+evaluate right child block     
             var rightIt: VBinary
-            evaluateBlock(rightNode, consts, rightIt)
+            evaluateBlock(rightNode, consts, rightIt, omitNewlines=omitNewlines)
 
             # get operand & added to the instructions
             let (newOp, replaceOp) = 
@@ -444,20 +385,62 @@ proc evaluateBlock*(blok: Node, consts: var ValueArray, it: var VBinary, isDicti
         lastOpStore = -1
         it.addByte(op)
 
-    # TODO(Errors) Line number messed up at start of block
-    #  let's say we do 
-    #  ```
-    #  do [
-    #      print 3/0
-    #
-    #  ]
-    #  ```
-    #  The line of the error will be messed up. This wouldn't happen if it was
-    #  the second command within that block. (And I have no idea / don't remember)
-    #  why this could be happening... (Nor is it necessarily related to the evaluator)
-    #  labels: error handling, bug, evaluation, ast
-    template addEol(n: untyped): untyped =
-        it.addOpWithNumber(opEol, n, hasShortcut=false)
+    template addAttributesCleanup(call: Node): untyped =
+        # whatever attributes were given to a call, and it didn't use
+        # (or a function it called), shouldn't end up in the next one;
+        # so, they go: the function's name first - in case we have
+        # to say something about them - and then, these attributes
+        # (only these: others, already set, may be for another call)
+        var given: ValueArray
+        var names, twice: seq[string]
+        for child in call.children:
+            if child.kind == AttributeNode:
+                if child.value.s in names: twice.add(child.value.s)
+                names.add(child.value.s)
+                given.add(newString(child.value.s))
+        if given.len > 0:
+            # (a path call, e.g. `this\p.title: ...`, has no name to give)
+            let name = if (not call.value.isNil) and call.value.kind in {Word, Literal, Label, String}: call.value.s
+                       else: ""
+            for attr in twice:
+                warnAt(call.line): Warning_DuplicateAttribute(name, attr)
+            given.insert(newString(name), 0)
+            addConst(newBlock(given), opClearA, hasShortcut=false)
+
+    template warnAt(line: uint32, action: untyped): untyped =
+        # (we're compiling, not running: so, the line is
+        # the node's own - not whatever is running now)
+        let runningLine = CurrentLine
+        CurrentLine = int(line)
+        action
+        CurrentLine = runningLine
+
+    func lastLine(node: Node): uint32 =
+        result = node.line
+        for child in node.children:
+            result = max(result, child.lastLine())
+
+    proc isTrailing(i: int): bool =
+        # an attribute after a call's last argument (e.g. `print x .lines`)
+        # belongs to no call: if there's nothing else after it on the same
+        # line, it'd just end up in the next one (on another line)
+        let attr = blok.children[i]
+        attr.kind == AttributeNode and attr.children.len == 1 and
+            attr.children[0].kind == ConstantValue and
+            i > 0 and blok.children[i-1].lastLine() == attr.line and
+            (i+1 == nLen or blok.children[i+1].line != attr.line)
+
+    var lastMarker: uint32 = 0
+
+    # Right before an instruction that may fail. Arguments are generated
+    # right-to-left, so this has to follow the generated code, not the source
+    template addEol(nd: Node): untyped =
+        if likely(not omitNewlines) and nd.line != 0 and nd.line != lastMarker:
+            lastMarker = nd.line
+            if lastMarker > 65535:
+                it.addByte([byte(opEolY), byte(lastMarker shr 24), byte(lastMarker shr 16), byte(lastMarker shr 8), byte(lastMarker)])
+            else:
+                it.addOpWithNumber(opEol, lastMarker, hasShortcut=false)
 
     #------------------------
     # MainLoop
@@ -467,50 +450,33 @@ proc evaluateBlock*(blok: Node, consts: var ValueArray, it: var VBinary, isDicti
         let item = blok.children[i]
 
         var alreadyProcessed = false
-        
-        if item.kind == SpecialCall:
+
+        if item.kind == AttributeNode and isTrailing(i):
+            warnAt(item.line): Warning_TrailingAttribute(item.value.s)
+            alreadyProcessed = true
+        elif item.kind == SpecialCall:
             lastOpStore = -1
             case item.op:
                 of opIf:        
                     optimizeConditional(consts, it, item, withInversion=true)
-                    when defined(PROFILER):
-                        if alreadyProcessed:
-                            hookOptimProfiler("opIf")
                 of opUnless:    
                     optimizeConditional(consts, it, item)
-                    when defined(PROFILER):
-                        if alreadyProcessed:
-                            hookOptimProfiler("opUnless")
                 of opSwitch:    
-                    # TODO(VM/eval) `switch` not working properly in `print` block?
-                    #  For example this: https://github.com/arturo-lang/arturo/blob/even-more-RC-problem-solving/examples/rosetta/practical%20numbers.art#L24-L25
-                    #  if written like: ```
-                    #  print ["666" (practical? 666) ? -> "is" -> "is not" "a practical number"]
-                    #  ```
-                    #  the whole thing freezes
-                    #  labels: vm, bug, evaluator
                     optimizeConditional(consts, it, item, isSwitch=true, withInversion=true)
-                    when defined(PROFILER):
-                        if alreadyProcessed:
-                            hookOptimProfiler("opSwitch")
                 of opWhile:     
                     optimizeConditional(consts, it, item, withLoop=true, withInversion=true)
-                    when defined(PROFILER):
-                        if alreadyProcessed:
-                            hookOptimProfiler("opWhile")
                 else:
                     discard # won't reach here
 
-        if not alreadyProcessed:
+        if alreadyProcessed:
+            lastMarker = 0
+        else:
 
             for instruction in traverse(item):
 
                 case instruction.kind:
                     of RootNode:
                         discard
-                    of NewlineNode:
-                        if likely(not omitNewlines):
-                            addEol(instruction.line)
                     of ConstantValue:
                         var alreadyPut = false
                         let iv {.cursor.} = instruction.value
@@ -553,16 +519,17 @@ proc evaluateBlock*(blok: Node, consts: var ValueArray, it: var VBinary, isDicti
                                 if iv.a.len == 0:
                                     addSingleCommand(opConstA)
                                     alreadyPut = true
-                            of Dictionary:
-                                if iv.d.len == 0:
-                                    addSingleCommand(opConstD)
-                                    alreadyPut = true
+                            # (no shortcut for empty Dictionaries: they're
+                            # never literals, but actual values - that may be
+                            # changed in-place; so we have to push the very
+                            # value, not a shared constant)
                             else:
                                 discard
 
                         if not alreadyPut:
                             addConst(instruction.value, opPush)
                     of VariableLoad:
+                        addEol(instruction)
                         addVariableLoad(instruction)
                     of AttributeNode:
                         addConst(instruction.value, opAttr)
@@ -573,48 +540,115 @@ proc evaluateBlock*(blok: Node, consts: var ValueArray, it: var VBinary, isDicti
                             lastOpStore = addConstAndGetIndex(instruction.value, opStore)
                             lastOpStorePos = it.len
                     of OtherCall:
-                        addConst(instruction.value, opCall)
+                        addEol(instruction)
+                        if unlikely(ScopedCode):
+                            addConst(instruction.value, opCallS, hasShortcut=false)
+                        else:
+                            addConst(instruction.value, opCall)
+                        addAttributesCleanup(instruction)
                     of BuiltinCall:
+                        addEol(instruction)
                         addSingleCommand(instruction.op)
+                        addAttributesCleanup(instruction)
                     of SpecialCall:
+                        addEol(instruction)
                         # TODO(VM/eval) nested `switch` calls are not being optimized
                         #  labels: vm, evaluator, performance, enhancement
                         addSingleCommand(instruction.op)
+                        addAttributesCleanup(instruction)
                     # of MethodCall:
                     #     addSingleCommand(opInvoke)
                         #addConst(instruction.value, opMeth)
 
         i += 1
 
+func holdsReferenceValues(v: Value, depth = 0): bool =
+    ## Check whether given block contains values - not code -
+    ## that may be changed in-place, or even reference themselves:
+    ## e.g. a Dictionary or an Object, coming from an evaluated `@[...]`
+    ##
+    ## Such a block can be neither (safely) hashed, nor share its
+    ## translation with another one that just looks the same
+    if depth > 1000: return true     # most likely, a block containing itself
+
+    for item in v.a:
+        case item.kind:
+            of Dictionary, Object, Store:
+                return true
+            of Block, Inline:
+                if holdsReferenceValues(item, depth+1):
+                    return true
+            else:
+                discard
+    return false
+
 #=======================================
 # Main
 #=======================================
 
-proc doEvalAndCheckSafety*(root: Value, isDictionary=false, isFunctionBlock=false, omitNewlines=false, useStored: static bool = true): (Translation, bool) {.inline.} = 
+proc doEvalAndCheckSafety*(root: Value, isDictionary=false, isFunctionBlock=false, omitNewlines=false, useStored: static bool = true, params: seq[string] = @[]): (Translation, bool) {.inline.} = 
     ## Take a parsed Block of values and return its Translation - 
     ## that is: the constants found + the list of bytecode instructions
     
     var vhash {.used.}: Hash = -1
     
     when useStored:
-        if not root.dynamic:
-            vhash = hash(root)
-            if (let storedTranslation = getStoredTranslation(root, vhash, isDictionary, isFunctionBlock, omitNewlines); not storedTranslation.isNil):
+        # Read-only blocks (i.e. compiled constants) are copied on assignment
+        # and when passed to functions, while direct writes (`set`, paths)
+        # reset the cache: so, their translation can live on the value itself,
+        # and we can skip deep-hashing them on every execution
+        let cacheable = root.readonly and not root.dynamic and root.kind in {Block, Inline} and
+                        not isDictionary and not isFunctionBlock and not omitNewlines
+        if cacheable and not root.cachedTrans.isNil and root.cachedTrans.isUpToDate():
+            return (root.cachedTrans, true)
+
+        if not root.dynamic and not (root.kind in {Block, Inline} and holdsReferenceValues(root)):
+            HashingCode = true
+            try:     vhash = hash(root)
+            finally: HashingCode = false
+            if root.kind in {Block, Inline}:
+                for tok in root.a:
+                    vhash = vhash !& int(tok.ln)
+                # same body, different params => different translation
+                for param in params:
+                    vhash = vhash !& hash(param)
+                # scoped code => different translation
+                if root.scoped:
+                    vhash = vhash !& 1
+                vhash = !$vhash
+            if (let storedTranslation = StoredTranslations.getOrDefault(vhash, nil); not storedTranslation.isNil and storedTranslation.isUpToDate()):
+                if cacheable: root.cachedTrans = storedTranslation
+
                 return (storedTranslation, true)
 
     var consts: ValueArray
     var it: VBinary
 
-    let (astNode, canStore {.used.})  = generateAst(root, asDictionary=isDictionary, asFunction=isFunctionBlock)
-    evaluateBlock(astNode, consts, it, isDictionary=isDictionary, omitNewlines=omitNewlines)
+    let wasScoped = ScopedCode
+    ScopedCode = root.scoped
+    var trackedPaths = move TrackedPaths
+    let wasTracking = TrackPaths
+    TrackPaths = useStored
+    var canStore {.used.}: bool
+    try:
+        var astNode: Node
+        (astNode, canStore) = generateAst(root, asDictionary=isDictionary, asFunction=isFunctionBlock, params=params)
+        InlinedCanStore = true
+        evaluateBlock(astNode, consts, it, isDictionary=isDictionary, omitNewlines=omitNewlines)
+    finally:
+        ScopedCode = wasScoped
+        TrackPaths = wasTracking
+        swap(trackedPaths, TrackedPaths)
+    canStore = canStore and InlinedCanStore
     it.add(byte(opEnd))
 
-    var res = Translation(constants: consts, instructions: it)
+    var res = Translation(constants: consts, instructions: it, trackedPaths: move trackedPaths)
 
     #dump(newBytecode(result))
     when useStored:
         if canStore and (vhash != -1):
-            storeTranslation(root, vhash, isDictionary, isFunctionBlock, omitNewlines, res)
+            StoredTranslations[vhash] = res
+            if cacheable: root.cachedTrans = res
         return (res, canStore)
     else:
         return (res, false)

@@ -93,8 +93,14 @@ func `==`*(a, b: VVersion): bool {.inline.} =
 func `<`*(a, b: VVersion): bool {.inline.} =
     cmp(a,b) == -1
 
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.push warning[InvalidCmpOp]: off.}
+
 func `>`*(a, b: VVersion): bool {.inline.} =
     cmp(a,b) == 1
+
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.pop.}
 
 func `$`*(v: VVersion): string {.inline.} =
     fmt("{v.major}.{v.minor}.{v.patch}{v.prerelease}{v.extra}")
@@ -123,6 +129,9 @@ func newVVersion*(v: string): VVersion =
             extraPart = ""
 
     let parts: seq[string] = numPart.split(".")
+    if parts.len != 3:
+        raise newException(ValueError, "not a valid version: " & v)
+
     result = VVersion(
         major: parseInt(parts[0]),
         minor: parseInt(parts[1]),

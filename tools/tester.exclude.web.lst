@@ -1,0 +1,121 @@
+cmdline
+error.crashes
+error.lines
+error.messages
+error.positions
+events.pending
+imports
+lib.files
+lib.collections.compress
+lib.native
+lib.stores
+lib.stores.inplace
+parallelism
+compiler.ScriptNotExists
+runtime.FileNotFound.1
+runtime.FileNotFound.2
+lib.arithmetic
+lib.crypto
+lib.databases
+sorting
+assertion.AssertionFailed.1
+assertion.AssertionFailed.2
+assertion.ensureWithCustomMessage
+lib.core.unstack.StackUnderflow
+program.panic
+program.panic.underscores
+runtime.CannotConvert
+runtime.CannotConvertDifferentDimensions
+runtime.IncompatibleQuantityOperation
+runtime.ConversionFailed
+runtime.DatabaseFailed
+runtime.DivisionByZero
+runtime.IncompatibleBlockValueAttribute
+runtime.IntegerOperationOverflow
+runtime.KeyNotFound
+runtime.KeyNotFound.underscores
+runtime.NotEnoughArguments.1
+runtime.NotEnoughArguments.2
+runtime.InvalidValue
+runtime.OutOfBounds
+runtime.ParsingFailed.csv
+runtime.ParsingFailed.json
+runtime.ParsingFailed.toml
+runtime.ParsingFailed.xml
+runtime.ParsingFailed.yaml
+runtime.RangeWIthZeroStep
+runtime.SymbolNotFound
+runtime.UnitExponentOutOfRange.1
+runtime.UnitExponentOutOfRange.2
+runtime.WrongArgumentType.1
+runtime.WrongArgumentType.2
+runtime.WrongArgumentType.3
+syntax.EmptyCharacter
+syntax.InvalidNumberLiteral
+syntax.MissingClosingBracket
+syntax.NewlineInQuotedString
+syntax.StrayClosingBracket
+syntax.UnterminatedString.1
+syntax.UnterminatedString.2
+ABC incremental counts
+ABC words
+Alternade words
+Anadromes
+Anagrams
+Anagrams/Deranged anagrams
+Change e letters to i in words
+Changeable words
+Empty directory
+Execute Brain****
+Find words which contain all the vowels
+Find words which contain the most consonants
+Find words which contains more than 3 e vowels
+Find words whose first and last three letters are equal
+Find words with alternating vowels and consonants
+Hex words
+I before E except after C
+Modulinos -- Library
+Modulinos -- Main
+Odd word problem
+Odd words
+Ordered words
+Parallel calculations
+Prime words
+Read a configuration file
+Same fringe
+Stream merge
+Teacup rim text
+Textonyms
+Word wheel
+Words containing "the" substring
+Words from neighbour ones
+Harmonic series
+Factors of a Mersenne number
+Arithmetic/Rational
+CSV to HTML translation
+JSON
+Ordered partitions
+Runge-Kutta method
+Strip block comments
+Subleq
+Top rank per group
+Ackermann function
+Safe primes and unsafe primes
+runtime.InvalidOperation
+lib.arithmetic.bignum
+parser.bignum
+quantities.currencies
+Curzon numbers
+Exceptions
+Juggler sequence
+Left factorials
+Magic constant
+Penta-power prime seeds
+Repunit primes
+XML/Input
+net.errors
+net.tls
+lib.system.cd
+runtime.DirectoryNotFound
+bytecode
+attributes

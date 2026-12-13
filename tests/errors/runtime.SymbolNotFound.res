@@ -1,8 +1,9 @@
-══╡ Name Error ╞══════════════════════════════════════════════════════════════════════════════════════════ <script> ══
+
+══╡ Name Error ╞════════════════════════════════════════════════════ <script> ══
 
   Cannot resolve requested value
 
-  Identifier not found: 
+  Identifier not found:
       y
 
   ┃ File: tests/errors/runtime.SymbolNotFound.art
@@ -15,3 +16,4 @@
   Hint: Perhaps you meant... type ?
                        or... hypot ?
                        or... type? ?
+

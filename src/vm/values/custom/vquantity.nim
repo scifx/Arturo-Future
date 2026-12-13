@@ -14,11 +14,19 @@
 
 import algorithm, std/enumutils, math, parseutils, sequtils, strutils, tables
 
-when not defined(WEB):
+import vm/bundle/uses
+
+# exchange rates (fetched online): everywhere but on the Web -
+# & in bundles without currencies (the bundler adds Quantities, if there are)
+const ExchangeRatesOnline = not defined(WEB) and bundleUses("Quantities")
+
+when ExchangeRatesOnline:
     import asyncdispatch, httpClient, std/json
 
-when defined(GMP):
+when not defined(WEB):
     import helpers/bignums as BignumsHelper
+else:
+    import helpers/jsbignums as BignumsHelper
 
 import vm/values/custom/vrational
 import vm/errors
@@ -130,8 +138,7 @@ var
     Quantities          : Table[SubUnit, Quantity]
     UserUnits           : Table[string, string]
 
-    LastSignature       : QuantitySignature = int(pow(6.0,11.0))
-    SignatureStep       : QuantitySignature = int(pow(6.0,20.0))
+    LastSignature       : QuantitySignature = int(pow(11.0,11.0))
 
     ExchangeRates       : Table[string, float]
 
@@ -146,6 +153,7 @@ generateConstantDefinitions()
 #=======================================
 
 proc toQuantity*(vstr: string, atoms: Atoms): Quantity
+proc `$`*(punit: PrefixedUnit): string
 proc `$`*(q: Quantity): string 
 proc inspect*(q: Quantity)
 
@@ -181,10 +189,22 @@ func isCurrency(q: Quantity): bool {.inline.} =
 func isTemperature(q: Quantity): bool {.inline.} =
     return q.signature == (static parsePropertyFormula("K"))
 
+proc hasCurrencies*(atoms: Atoms): bool =
+    ## Is any of the given units a currency?
+    ## (e.g. `USD`, or `EUR/kg`)
+    for atom in atoms:
+        if Quantities.getOrDefault(atom.unit.u).isCurrency():
+            return true
+
 proc getExchangeRate(curr: string): float =
     let s = toLowerAscii(curr)
     if ExchangeRates.len == 0:
-        when not defined(WEB):
+        when defined(WEB):
+            # (no exchange rates to fetch)
+            Error_UnsupportedFeature("currency conversion", "Web builds")
+        elif defined(BUNDLE) and not ExchangeRatesOnline:
+            Error_UnsupportedFeature("currency conversion", "this bundle")
+        elif ExchangeRatesOnline:
             let url = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json"
             let content = waitFor (newAsyncHttpClient().getContent(url))
             let response = parseJson(content)
@@ -205,10 +225,15 @@ proc getPrimitive(unit: PrefixedUnit): Quantity =
     elif unit.p != No_Prefix:
         result.value *= Powers[ord(unit.p) + 18]
 
+func addSignature(a: var QuantitySignature, b: QuantitySignature, power: AtomExponent) {.inline.} =
+    # user-defined units have (pseudo-)random signatures,
+    # so we let the calculation wrap around
+    a = cast[QuantitySignature](cast[uint64](a) + cast[uint64](b) * cast[uint64](int64(power)))
+
 proc getSignature*(atoms: Atoms): QuantitySignature =
     for atom in atoms:
         let prim = getPrimitive(atom.unit)
-        result += prim.signature * atom.power
+        result.addSignature(prim.signature, atom.power)
 
 proc getValue(atoms: Atoms): QuantityValue =
     result = 1//1
@@ -225,6 +250,8 @@ proc flatten*(atoms: Atoms): Atoms =
 
     for (unit, power) in pairs(cnts):
         if power != 0:
+            if unlikely(power notin AtomExponent.low..AtomExponent.high):
+                Error_UnitExponentOutOfRange($(unit), power)
             result.add (unit: unit, power: AtomExponent(power))
 
 proc reverse*(atoms: Atoms): Atoms =
@@ -239,7 +266,9 @@ proc unitAlaCarte*(str: string): PrefixedUnit =
     var newQuantity = toQuantity("1", @[])
     newQuantity.signature = LastSignature
     newQuantity.base = true
-    LastSignature += SignatureStep
+    # next one: pseudo-random (as with evenly-spaced signatures,
+    # combinations of different units would collide)
+    LastSignature = cast[QuantitySignature](cast[uint64](LastSignature) * 6364136223846793005'u64 + 1442695040888963407'u64)
     Quantities[subu] = newQuantity
     UserUnits[str] = str
 
@@ -264,7 +293,10 @@ proc parseAtoms*(str: string): Atoms =
         result.unit = parseSubUnit(unitStr)
         result.power = 1
         if i < at.len:
-            result.power = parseInt(at[i..^1])
+            let power = parseInt(at[i..^1])
+            if unlikely(power > AtomExponent.high):
+                Error_UnitExponentOutOfRange(unitStr, (when denominator: -power else: power))
+            result.power = power
 
         when denominator:
             result.power = -result.power
@@ -297,7 +329,7 @@ proc toQuantity*(v: QuantityValue, atoms: Atoms): Quantity =
 
     for atom in atoms:
         let prim = getPrimitive(atom.unit)
-        result.signature += prim.signature * atom.power
+        result.signature.addSignature(prim.signature, atom.power)
         result.value *= prim.value ^ atom.power
 
         if unlikely(atom.unit.u.kind == User):
@@ -305,13 +337,8 @@ proc toQuantity*(v: QuantityValue, atoms: Atoms): Quantity =
 
         result.atoms.add(atom)
 
-when defined(GMP):
-    proc toQuantity*(v: int | float | Int, atoms: Atoms): Quantity {.inline.} =
-        result = toQuantity(toRational(v), atoms)
-else:
-    proc toQuantity*(v: int | float, atoms: Atoms): Quantity {.inline.} =
-        result = toQuantity(toRational(v), atoms)
-
+proc toQuantity*(v: int | float | Int, atoms: Atoms): Quantity {.inline.} =
+    result = toQuantity(toRational(v), atoms)
 proc parseValue(s: string): QuantityValue =
     if s.contains("."):
         result = toRational(parseFloat(s))
@@ -320,15 +347,12 @@ proc parseValue(s: string): QuantityValue =
         try:
             result = toRational(parseInt(ratparts[0]), parseInt(ratparts[1]))
         except ValueError:
-            when defined(GMP):
-                result = toRational(newInt(ratparts[0]), newInt(ratparts[1]))
+            result = toRational(newInt(ratparts[0]), newInt(ratparts[1]))
     else:
         try:
             result = toRational(parseInt(s))
         except ValueError:
-            when defined(GMP):
-                result = toRational(newInt(s))
-
+            result = toRational(newInt(s))
 proc toQuantity*(str: string): Quantity =
     let parts = str.split(" ")
 
@@ -470,7 +494,7 @@ proc `==`*(a, b: Quantity): bool =
     if not (a =~ b):
         return false
 
-    let convB = b.convertTo(a.atoms)
+    let convB = b.convertQuantity(a.atoms)
 
     return a.original == convB.original
 
@@ -480,18 +504,17 @@ func `==`*(a: Quantity, b: int | float | QuantityValue): bool =
 func `==`*(a: int | float | QuantityValue, b: Quantity): bool =
     return a == b.original
 
-when defined(GMP):
-    func `==`*(a: Quantity, b: Int): bool =
-        return a.original == b
+func `==`*(a: Quantity, b: Int): bool =
+    return a.original == b
 
-    func `==`*(a: Int, b: Quantity): bool =
-        return a == b.original
+func `==`*(a: Int, b: Quantity): bool =
+    return a == b.original
 
 proc `<`*(a, b: Quantity): bool =
     if not (a =~ b):
         return false
 
-    let convB = b.convertTo(a.atoms)
+    let convB = b.convertQuantity(a.atoms)
 
     return a.original < convB.original
 
@@ -501,33 +524,25 @@ func `<`*(a: Quantity, b: int | float | QuantityValue): bool =
 func `<`*(a: int | float | QuantityValue, b: Quantity): bool =
     return a < b.original
 
-when defined(GMP):
-    func `<`*(a: Quantity, b: Int): bool =
-        return a.original < b
+func `<`*(a: Quantity, b: Int): bool =
+    return a.original < b
 
-    func `<`*(a: Int, b: Quantity): bool =
-        return a < b.original
+func `<`*(a: Int, b: Quantity): bool =
+    return a < b.original
+
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.push warning[InvalidCmpOp]: off.}
 
 proc `>`*(a, b: Quantity): bool =
     if not (a =~ b):
         return false
 
-    let convB = b.convertTo(a.atoms)
+    let convB = b.convertQuantity(a.atoms)
 
     return a.original > convB.original
 
-func `>`*(a: Quantity, b: int | float | QuantityValue): bool =
-    return a.original > b
-
-func `>`*(a: int | float | QuantityValue, b: Quantity): bool =
-    return a > b.original
-
-when defined(GMP):
-    func `>`*(a: Quantity, b: Int): bool =
-        return a.original > b
-
-    func `>`*(a: Int, b: Quantity): bool =
-        return a > b.original
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.pop.}
 
 #=======================================
 # Operators
@@ -535,7 +550,7 @@ when defined(GMP):
 
 proc `+`*(a, b: Quantity): Quantity =
     if not (a =~ b):
-        Error_CannotConvertDifferentDimensions(getProperty(a), getProperty(b))
+        Error_IncompatibleQuantityOperation("add", $(a), $(b), getProperty(a), getProperty(b))
 
     let convB = b.convertTo(a.atoms)
 
@@ -544,28 +559,21 @@ proc `+`*(a, b: Quantity): Quantity =
 proc `+`*(a: Quantity, b: int | float | QuantityValue): Quantity =
     result = toQuantity(a.original + b, a.atoms)
 
-when defined(GMP):
-    proc `+`*(a: Quantity, b: Int): Quantity =
-        result = toQuantity(a.original + b, a.atoms)
+proc `+`*(a: Quantity, b: Int): Quantity =
+    result = toQuantity(a.original + b, a.atoms)
 
 proc `+=`*(a: var Quantity, b: Quantity) =
-    if not (a =~ b):
-        Error_CannotConvertDifferentDimensions(getProperty(a), getProperty(b))
-
-    let convB = b.convertTo(a.atoms)
-
-    a.original += convB.original
+    a = a + b
 
 proc `+=`*(a: var Quantity, b: int | float | QuantityValue) =
-    a.original += b
+    a = a + b
 
-when defined(GMP):
-    proc `+=`*(a: var Quantity, b: Int) =
-        a.original += b
+proc `+=`*(a: var Quantity, b: Int) =
+    a = a + b
 
 proc `-`*(a, b: Quantity): Quantity =
     if not (a =~ b):
-        Error_CannotConvertDifferentDimensions(getProperty(a), getProperty(b))
+        Error_IncompatibleQuantityOperation("sub", $(a), $(b), getProperty(a), getProperty(b))
 
     let convB = b.convertTo(a.atoms)
 
@@ -574,24 +582,17 @@ proc `-`*(a, b: Quantity): Quantity =
 proc `-`*(a: Quantity, b: int | float | QuantityValue): Quantity =
     result = toQuantity(a.original - b, a.atoms)
 
-when defined(GMP):
-    proc `-`*(a: Quantity, b: Int): Quantity =
-        result = toQuantity(a.original - b, a.atoms)
+proc `-`*(a: Quantity, b: Int): Quantity =
+    result = toQuantity(a.original - b, a.atoms)
 
 proc `-=`*(a: var Quantity, b: Quantity) =
-    if not (a =~ b):
-        Error_CannotConvertDifferentDimensions(getProperty(a), getProperty(b))
-
-    let convB = b.convertTo(a.atoms)
-
-    a.original -= convB.original
+    a = a - b
 
 proc `-=`*(a: var Quantity, b: int | float | QuantityValue) =
-    a.original -= b
+    a = a - b
 
-when defined(GMP):
-    proc `-=`*(a: var Quantity, b: Int) =
-        a.original -= b
+proc `-=`*(a: var Quantity, b: Int) =
+    a = a - b
 
 proc `*`*(a, b: Quantity): Quantity =
     if a =~ b:
@@ -606,22 +607,20 @@ proc `*`*(a: Quantity, b: int | float | QuantityValue): Quantity =
 proc `*`*(a: int | float | QuantityValue, b: Quantity): Quantity =
     result = toQuantity(a * b.original, b.atoms)
 
-when defined(GMP):
-    proc `*`*(a: Quantity, b: Int): Quantity =
-        result = toQuantity(a.original * b, a.atoms)
+proc `*`*(a: Quantity, b: Int): Quantity =
+    result = toQuantity(a.original * b, a.atoms)
 
-    proc `*`*(a: Int, b: Quantity): Quantity =
-        result = toQuantity(a * b.original, b.atoms)
+proc `*`*(a: Int, b: Quantity): Quantity =
+    result = toQuantity(a * b.original, b.atoms)
 
 proc `*=`*(a: var Quantity, b: Quantity) =
     a = a * b
 
 proc `*=`*(a: var Quantity, b: int | float | QuantityValue) =
-    a.original *= b
+    a = a * b
 
-when defined(GMP):
-    proc `*=`*(a: var Quantity, b: Int) =
-        a.original *= b
+proc `*=`*(a: var Quantity, b: Int) =
+    a = a * b
 
 proc `/`*(a, b: Quantity): Quantity =
     if a =~ b:
@@ -633,41 +632,44 @@ proc `/`*(a, b: Quantity): Quantity =
 proc `/`*(a: Quantity, b: int | float | QuantityValue): Quantity =
     result = toQuantity(a.original / b, a.atoms)
 
-when defined(GMP):
-    proc `/`*(a: Quantity, b: Int): Quantity =
-        result = toQuantity(a.original / b, a.atoms)
+proc `/`*(a: Quantity, b: Int): Quantity =
+    result = toQuantity(a.original / b, a.atoms)
 
 proc `/=`*(a: var Quantity, b: Quantity) =
     a = a / b
 
 proc `/=`*(a: var Quantity, b: int | float | QuantityValue) =
-    a.original /= b
+    a = a / b
 
-when defined(GMP):
-    proc `/=`*(a: var Quantity, b: Int) =
-        a.original /= b
+proc `/=`*(a: var Quantity, b: Int) =
+    a = a / b
 
 proc `//`*(a: Quantity, b: int | float | Quantity | QuantityValue): Quantity =
     a / b
 
-when defined(GMP):
-    proc `//`*(a: Quantity, b: Int): Quantity =
-        a / b
+proc `//`*(a: Quantity, b: Int): Quantity =
+    a / b
 
 proc `//=`*(a: var Quantity, b: int | float | Quantity | QuantityValue) =
     a = a // b
 
-when defined(GMP):
-    proc `//=`*(a: var Quantity, b: Int) =
-        a = a // b
+proc `//=`*(a: var Quantity, b: Int) =
+    a = a // b
 
 proc `^`*(a: Quantity, b: int): Quantity =
+    if b == 0:
+        # anything to the power of 0 is 1 - with no units
+        return toQuantity(1, @[])
+
     result = a
 
     var i = 1
-    while i < b:
+    while i < abs(b):
         result = result * a
         inc i
+
+    if b < 0:
+        result = toQuantity(reciprocal(result.original), flatten(reverse(result.atoms)))
 
 proc `^=`*(a: var Quantity, b: int) =
     a = a ^ b
@@ -717,7 +719,8 @@ proc `$`*(q: Quantity): string =
     elif unlikely(q.isTemperature()):
         result = stringify(q.original, TemperatureRational) & (if q.atoms[0].unit.u.core == K_CoreUnit: " " else: "") & $q.atoms
     else:
-        result = stringify(q.original) & " " & $q.atoms
+        let units = $q.atoms
+        result = stringify(q.original) & (if units.len > 0: " " & units else: "")
 
 func codify*(expo: AtomExponent): string =
     if expo notin [-1, 1]:
@@ -731,7 +734,11 @@ proc codify*(unit: SubUnit): string =
         of User: UserUnits[unit.name]
 
 proc codify*(punit: PrefixedUnit): string =
-    $(punit.p) & codify(punit.u)
+    # the prefix as written in code (e.g. `u`), not its symbol (e.g. `μ`)
+    let prefix =
+        if punit.p == No_Prefix: ""
+        else: (symbolName(punit.p)).replace("_Prefix","")
+    prefix & codify(punit.u)
 
 proc codify*(atom: Atom): string =
     codify(atom.unit) & codify(atom.power)
@@ -783,13 +790,11 @@ proc inspect*(q: Quantity) =
 proc initQuantities*() =
     Properties = generateProperties()
 
-    when not defined(WEB):
-        Quantities = generateQuantities()
+    Quantities = generateQuantities()
 
     addRuntimeQuantities()
 
-    when defined(GMP):
-        generateConstants()
+    generateConstants()
 
 #=======================================
 # Testing

@@ -29,10 +29,13 @@
 import lexbase, os, streams
 import strutils, tables, unicode
 
-import vm/[errors, values/value]
+import vm/[errors, runtime, values/value]
 import vm/values/custom/[verror, vquantity, vsymbol]
 
-import helpers/strings
+import helpers/[identifiers, strings]
+
+when defined(WEB):
+    import helpers/jsbignums
 
 #=======================================
 # Types
@@ -40,6 +43,9 @@ import helpers/strings
 
 type
     Parser = object of BaseLexer
+        noLines: bool
+        fileId: int
+        typeScope: uint32
         value: string
         values: seq[ValueArray]
         symbol: VSymbol
@@ -83,50 +89,18 @@ const
     Symbols                     = {'~', '!', '@', '#', '$', '%', '^', '&', '*', '-', '=', '+', '<', '>', '/', '|', '?'}
     Letters                     = {'a'..'z', 'A'..'Z'}
     PermittedIdentifiers_Start  = Letters + {Underscore}
-    PermittedColorChars         = Letters + Numbers
     PermittedIdentifiers_In     = PermittedIdentifiers_Start + Numbers
+    PermittedColorChars         = Letters + Numbers
     PermittedQuantityChars      = Letters + Numbers + {'.', '/'}
     
     SemVerExtra                 = Letters + PermittedNumbers_Start + {'+', '-', '.'}
-
-func appendUtf8Rune(target: var string, source: openArray[char], pos: int) {.inline.} =
-    let width = runeLenAt(source, pos)
-    for i in 0..<width:
-        target.add(source[pos + i])
-
-func isIdentifierStartAt(source: openArray[char], pos: int): bool {.inline.} =
-    if pos >= source.len:
-        return false
-
-    let ch = source[pos]
-    if ch in PermittedIdentifiers_Start:
-        return true
-    if ord(ch) < 128:
-        return false
-
-    var rune: Rune
-    fastRuneAt(source, pos, rune, false)
-    result = rune.isAlpha or rune.isTitle
-
-func isIdentifierContinueAt(source: openArray[char], pos: int): bool {.inline.} =
-    if pos >= source.len:
-        return false
-
-    let ch = source[pos]
-    if ch in PermittedIdentifiers_In:
-        return true
-    if ord(ch) < 128:
-        return false
-
-    var rune: Rune
-    fastRuneAt(source, pos, rune, false)
-    result = rune.isAlpha or rune.isTitle or rune.isCombining
+    RadixTrailingChars          = PermittedIdentifiers_In
 
 #=======================================
 # Forward declarations
 #=======================================
 
-proc doParse*(input: string, isFile: bool = true): Value
+proc doParse*(input: string, isFile: bool = true, inFile: bool = false): Value
 proc parseDataBlock*(blk: Value): Value 
 
 #=======================================
@@ -136,12 +110,21 @@ proc parseDataBlock*(blk: Value): Value
 template Empty(s: var string): bool =
     s.len == 0
 
-func addAnnotatedTokenToBlock(blok: var Value, token: Value, p: var Parser)  =
-    token.ln = uint32(p.lineNumber)
+func radixName(base: int): string =
+    case base:
+        of 2  : "binary"
+        of 8  : "octal"
+        else  : "hexadecimal"
+
+template invalidRadixDigit(buf: untyped, pos: int): char =
+    (if buf[pos] in RadixTrailingChars: buf[pos] else: EOF)
+
+func addAnnotatedTokenToBlock(blok: var Value, token: Value, line: int)  =
+    token.ln = uint32(line)
     blok.a.add(token)
 
 template AddToken(token: untyped): untyped =
-    topBlock.addAnnotatedTokenToBlock(token, p)
+    topBlock.addAnnotatedTokenToBlock(token, tokenLine)
 
 template LastToken(): untyped = 
     topBlock.a[^1]
@@ -152,6 +135,11 @@ template ReplaceLastToken(with: untyped): untyped =
 #=======================================
 # Helpers
 #=======================================
+
+proc currentTypeScope*(): uint32 =
+    ## The scope types are looked up in, in the current file
+    if FSP > 0: typeScopeOf(currentFrame().path)
+    else: 0
 
 # Error reporting
 
@@ -444,21 +432,17 @@ template parseCurlyString(p: var Parser) =
                     inc(pos)
             of '/':
                 if regexString:
-                    if p.buf[pos+1]==RCurly:
-                        inc(pos,2)
+                    # a `/` only closes the regex if followed by
+                    # (optional) flags and then `}`; otherwise,
+                    # it's just part of the pattern (e.g. `{//items/}`)
+                    var flagsEnd = pos + 1
+                    while p.buf[flagsEnd] in {'i','m','s'}:
+                        inc(flagsEnd)
+                    if p.buf[flagsEnd]==RCurly:
+                        for i in pos+1 ..< flagsEnd:
+                            add(regexFlags, p.buf[i])
+                        pos = flagsEnd + 1
                         break
-                    elif p.buf[pos+1] in {'i','m','s'}:
-                        add(regexFlags, p.buf[pos+1])
-                        inc(pos,2)
-                        while p.buf[pos] in {'i','m','s'}:
-                            add(regexFlags, p.buf[pos])
-                            inc(pos)
-                        if p.buf[pos] != RCurly:
-                            p.lineNumber = initialLine
-                            Error_UnterminatedString("regex")
-                        else:
-                            inc(pos)
-                            break
                     else:
                         add(p.value, p.buf[pos])
                         inc(pos)
@@ -541,51 +525,34 @@ template parseSafeString(p: var Parser) =
 template parseIdentifier(p: var Parser, alsoAddCurrent: bool) =
     var pos = p.bufpos
     when alsoAddCurrent:
-        if p.buf[pos] in PermittedIdentifiers_Start:
+        if p.buf[pos] < '\128':
             add(p.value, p.buf[pos])
             inc(pos)
         else:
-            appendUtf8Rune(p.value, p.buf, pos)
-            inc(pos, runeLenAt(p.buf, pos))
+            let startLen = identifierCharLen(p.buf, pos, start=true)
+            for i in 0..<startLen:
+                add(p.value, p.buf[pos+i])
+            inc(pos, startLen)
     else:
         inc(pos)
     let initialPos = pos
-    while isIdentifierContinueAt(p.buf, pos):
-        if p.buf[pos] in PermittedIdentifiers_In:
+    while true:
+        # fast path: plain ASCII
+        while p.buf[pos] in PermittedIdentifiers_In:
             add(p.value, p.buf[pos])
             inc(pos)
-        else:
-            appendUtf8Rune(p.value, p.buf, pos)
-            inc(pos, runeLenAt(p.buf, pos))
+        if p.buf[pos] < '\128': break
+        # unicode letters
+        let idLen = identifierCharLen(p.buf, pos)
+        if idLen == 0: break
+        for i in 0..<idLen:
+            add(p.value, p.buf[pos+i])
+        inc(pos, idLen)
     # '?' by itself shouldn't be a valid identifier   
     if p.buf[pos] == QuestionMark and pos != initialPos:
         add(p.value, QuestionMark)
         inc(pos)
     p.bufpos = pos
-
-template parseWordToken(p: var Parser, level: int) =
-    parseIdentifier(p, alsoAddCurrent=true)
-    if p.value.len == 1 and p.value[0] == Underscore:
-        AddToken newSymbol(underscore)
-    elif p.buf[p.bufpos] == Colon:
-        inc(p.bufpos)
-        AddToken newLabel(p.value)
-    elif p.buf[p.bufpos] == Backslash:
-        if isIdentifierStartAt(p.buf, p.bufpos+1) or 
-           (p.buf[p.bufpos+1] in PermittedNumbers_Start) or
-           p.buf[p.bufpos+1]==LBracket:
-            parsePath(p, newWord(p.value), level)
-            if p.buf[p.bufpos]==Colon:
-                inc(p.bufpos)
-                AddToken newPathLabel(p.values[^1])
-            else:
-                AddToken newPath(p.values[^1])
-            discard p.values.pop()
-        else:
-            inc(p.bufpos)
-            AddToken newSymbol(backslash)
-    else:
-        AddToken newWord(p.value)
 
 template parseNumber(p: var Parser, inPath: bool = false) =
     var pos = p.bufpos
@@ -615,12 +582,24 @@ template parseNumber(p: var Parser, inPath: bool = false) =
             else:
                 numAllowedChars = {}
         
+            if numBase != 10 and p.buf[pos] notin numAllowedChars:
+                # a radix prefix (`0x`, `0b`, `0o`) with no valid digits after it
+                Error_InvalidNumberLiteral(radixName(numBase), invalidRadixDigit(p.buf, pos))
+
             if p.buf[pos] in numAllowedChars:
                 while p.buf[pos] in numAllowedChars:
                     add(p.value, p.buf[pos])
                     inc(pos)
 
-                p.value = $(parseNumFromString(p.value, numBase))
+                # e.g. `0o049` or `0xfg`: don't silently split it in two
+                if p.buf[pos] in RadixTrailingChars or (p.buf[pos] == Dot and p.buf[pos+1] in Digits):
+                    Error_InvalidNumberLiteral(radixName(numBase), p.buf[pos])
+
+                when defined(WEB):
+                    # (JS numbers can't hold more than 32 bits here)
+                    p.value = toString(big(cstring(p.value)))
+                else:
+                    p.value = parseNumFromString(p.value, numBase)
                 p.bufpos = pos
                 alreadyParsedNumber = true
             else:
@@ -909,27 +888,28 @@ template parsePath(p: var Parser, root: Value, curLevel: int, asLiteral: bool = 
 
     while p.buf[p.bufpos]==Backslash:
         inc(p.bufpos)
-        if isIdentifierStartAt(p.buf, p.bufpos):
+        if isIdentifierStart(p.buf, p.bufpos):
             setLen(p.value, 0)
             parseIdentifier(p, alsoAddCurrent=true)
             p.values[^1].add(newLiteral(p.value))
-        else:
-            case p.buf[p.bufpos]:
-                of PermittedNumbers_Start:
-                    setLen(p.value, 0)
-                    parseNumber(p, inPath=true)
-                    if hasDot: p.values[^1].add(newFloating(p.value))
-                    else: p.values[^1].add(newInteger(p.value))
-                of LBracket:
-                    when asLiteral:
-                        break
-                    else:
-                        inc(p.bufpos)
-                        setLen(p.value,0)
-                        var subblock = parseBlock(p,curLevel+1,isSubBlock=true)
-                        p.values[^1].add(subblock)
-                else:
+            continue
+
+        case p.buf[p.bufpos]:
+            of PermittedNumbers_Start:
+                setLen(p.value, 0)
+                parseNumber(p, inPath=true)
+                if hasDot: p.values[^1].add(newFloating(p.value))
+                else: p.values[^1].add(newInteger(p.value))
+            of LBracket:
+                when asLiteral:
                     break
+                else:
+                    inc(p.bufpos)
+                    setLen(p.value,0)
+                    var subblock = parseBlock(p,curLevel+1,isSubBlock=true)
+                    p.values[^1].add(subblock)
+            else:
+                break
 
 template parseUnit(p: var Parser) =
     setLen(p.value, 0)
@@ -965,9 +945,41 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
     # if isSubBlock: topBlock = newBlock()
     # else: topBlock = newInline()
     let initialLine = p.lineNumber
+    var tokenLine: int
+
+    template parseAndAddIdentifier() =
+        parseIdentifier(p, alsoAddCurrent=true)
+        if p.value.len == 1 and p.value[0] == Underscore:
+            AddToken newSymbol(underscore)
+        elif p.buf[p.bufpos] == Colon:
+            inc(p.bufpos)
+            AddToken newLabel(p.value)
+        elif p.buf[p.bufpos] == Backslash:
+            if isIdentifierStart(p.buf, p.bufpos+1) or 
+               (p.buf[p.bufpos+1] in PermittedNumbers_Start) or
+               p.buf[p.bufpos+1]==LBracket:
+                parsePath(p, newWord(p.value), level)
+                if p.buf[p.bufpos]==Colon:
+                    inc(p.bufpos)
+                    AddToken newPathLabel(p.values[^1])
+                else:
+                    AddToken newPath(p.values[^1])
+                discard p.values.pop()
+            else:
+                inc(p.bufpos)
+                AddToken newSymbol(backslash)
+        else:
+            AddToken newWord(p.value)
+
     while true:
         setLen(p.value, 0)
         skip(p, scriptStr)
+        tokenLine = if p.noLines: 0 else: lineMarker(p.lineNumber, p.fileId)
+
+        # identifiers starting with a non-ASCII letter
+        if unlikely(p.buf[p.bufpos] >= '\128') and isIdentifierStart(p.buf, p.bufpos):
+            parseAndAddIdentifier()
+            continue
 
         case p.buf[p.bufpos]
             of EOF:
@@ -1000,7 +1012,7 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                     else:
                         AddToken newSymbol(colon)
                 else:
-                    AddToken newType(p.value)
+                    AddToken newType(p.value, p.typeScope)
             of PermittedNumbers_Start:
                 parseNumber(p)
                 if hasDot: 
@@ -1045,7 +1057,7 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
             of Symbols:
                 parseAndAddSymbol(p,topBlock)
             of Backslash:
-                if isIdentifierStartAt(p.buf, p.bufpos+1) or
+                if isIdentifierStart(p.buf, p.bufpos+1) or
                    (p.buf[p.bufpos+1] == LBracket):
                     parsePath(p, newWord("this"), level)
                     if p.buf[p.bufpos]==Colon:
@@ -1055,16 +1067,17 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                         AddToken newPath(p.values[^1])
                     discard p.values.pop()
                 elif p.buf[p.bufpos+1]==Backslash: 
-                    inc(p.bufpos)
+                    inc(p.bufpos, 2)
                     AddToken newSymbol(doublebackslash)
                 elif p.buf[p.bufpos+1] == '/':
-                    inc(p.bufpos)
+                    inc(p.bufpos, 2)
                     AddToken newSymbol(logicalor)
                 else: 
+                    inc(p.bufpos)
                     AddToken newSymbol(backslash)
                     
             of PermittedIdentifiers_Start:
-                parseWordToken(p, level)
+                parseAndAddIdentifier()
             of Tick:
                 # first try parsing it as a normal :literal
                 let initialP = p.bufpos
@@ -1086,12 +1099,12 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                     else:
                         p.bufpos = p.bufpos - 1
                         parseString(p, stopper=Tick)
+                        if Empty(p.value):
+                            Error_EmptyCharacter()
                         AddToken newChar(p.value)
-                    # else:
-                    #     Error_EmptyLiteral(p.lineNumber, getContext(p, p.bufpos-1))
                 else:
                     if p.buf[p.bufpos] == Backslash:
-                        if isIdentifierStartAt(p.buf, p.bufpos+1) or 
+                        if isIdentifierStart(p.buf, p.bufpos+1) or 
                            (p.buf[p.bufpos+1] in PermittedNumbers_Start):
                             parsePath(p, newWord(p.value), level, asLiteral=true)
                             # if p.buf[p.bufpos]==Colon:
@@ -1147,7 +1160,20 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
             of LParen:
                 inc(p.bufpos)
                 var subblock = parseBlock(p, level+1, isSubInline=true)
-                AddToken subblock
+                if p.buf[p.bufpos] == Backslash and
+                   (isIdentifierStart(p.buf, p.bufpos+1) or
+                    (p.buf[p.bufpos+1] in PermittedNumbers_Start) or
+                    p.buf[p.bufpos+1] == LBracket):
+                    # `(...)\path`
+                    parsePath(p, subblock, level)
+                    if p.buf[p.bufpos]==Colon:
+                        inc(p.bufpos)
+                        AddToken newPathLabel(p.values[^1])
+                    else:
+                        AddToken newPath(p.values[^1])
+                    discard p.values.pop()
+                else:
+                    AddToken subblock
             of RParen:
                 if isSubInline:
                     inc(p.bufpos)
@@ -1173,18 +1199,14 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                 elif p.buf[p.bufpos+1]=='\172': # ¬
                     AddToken newSymbol(logicalnot)
                     inc(p.bufpos, 2)
-                elif isIdentifierStartAt(p.buf, p.bufpos):
-                    parseWordToken(p, level)
                 else:
-                    inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
+                    inc(p.bufpos)
             of '\195':
                 if p.buf[p.bufpos+1]=='\184': # ø
                     AddToken newSymbol(slashedzero)
                     inc(p.bufpos, 2)
-                elif isIdentifierStartAt(p.buf, p.bufpos):
-                    parseWordToken(p, level)
                 else:
-                    inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
+                    inc(p.bufpos)
             of '\226':
                 if p.buf[p.bufpos+1]=='\136': 
                     case p.buf[p.bufpos+2]:
@@ -1219,10 +1241,7 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                             AddToken newSymbol(union)
                             inc(p.bufpos, 3)
                         else:
-                            if isIdentifierStartAt(p.buf, p.bufpos):
-                                parseWordToken(p, level)
-                            else:
-                                inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
+                            inc(p.bufpos, 2)
                 elif p.buf[p.bufpos+1]=='\138':
                     case p.buf[p.bufpos+2]:
                         of '\130': # ⊂
@@ -1244,19 +1263,11 @@ proc parseBlock(p: var Parser, level: int, isSubBlock: bool = false, isSubInline
                             AddToken newSymbol(logicalnand)
                             inc(p.bufpos, 3)    
                         else:
-                            if isIdentifierStartAt(p.buf, p.bufpos):
-                                parseWordToken(p, level)
-                            else:
-                                inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
-                elif isIdentifierStartAt(p.buf, p.bufpos):
-                    parseWordToken(p, level)
+                            inc(p.bufpos, 2)
                 else:
-                    inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
+                    inc(p.bufpos)
             else:
-                if isIdentifierStartAt(p.buf, p.bufpos):
-                    parseWordToken(p, level)
-                else:
-                    inc(p.bufpos, runeLenAt(p.buf, p.bufpos))
+                inc(p.bufpos)
 
     if scriptStr!="":
         topBlock.data = parseDataBlock(doParse(scriptStr,false))
@@ -1344,11 +1355,26 @@ proc parseDataBlock*(blk: Value): Value =
     else:
         result = parseAsBlock(blk, i)
 
-proc doParse*(input: string, isFile: bool = true): Value =
+proc doParse*(input: string, isFile: bool = true, inFile: bool = false): Value =
     ## Parse a string or file path
     ## and return the result as a Block of values
+    ## 
+    ## Use ``inFile`` when ``input`` is the contents of the file
+    ## in the current frame, so that syntax errors are reported 
+    ## at the corresponding line
 
     var p: Parser
+    p.noLines = not (isFile or inFile)
+
+    let sourcePath =
+        if isFile: input
+        elif inFile: currentFrame().path
+        else: ""
+
+    if not p.noLines:
+        p.fileId = sourceFileId(sourcePath)
+
+    p.typeScope = (if isFile: typeScopeOf(sourcePath) else: currentTypeScope())
 
     # open stream
     if isFile:
@@ -1357,17 +1383,26 @@ proc doParse*(input: string, isFile: bool = true): Value =
             if unlikely(not fileExists(filePath)):
                 Error_ScriptNotExists(input)
 
-        var stream = newFileStream(filePath)
+            var stream = newFileStream(filePath)
+        else:
+            var stream = newStringStream(filePath)
         lexbase.open(p, stream)
     else:
         var stream = newStringStream(input)
 
-        lexbase.open(p, stream)
+        # (a buffer just as big as the input, 
+        # instead of the default 8KB - each time)
+        lexbase.open(p, stream, bufLen = min(input.len + 1, 8192))
     try:
         # do parse    
         result = parseBlock(p, 0)
+    except VError as e:
+        if not p.noLines:
+            e.context = ErrorContext(line: p.lineNumber, file: sourcePath)
+        raise e
     except CatchableError as e:
-        CurrentLine = p.lineNumber
+        if not p.noLines:
+            CurrentLine = lineMarker(p.lineNumber, p.fileId)
         raise e
 
     # close lexer

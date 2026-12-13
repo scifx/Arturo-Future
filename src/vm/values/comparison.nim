@@ -14,21 +14,26 @@
 
 import tables, times, unicode
     
-when defined(GMP):
+when defined(WEB):
+    import helpers/jsbignums
+else:
     import helpers/bignums as BignumsHelper
+
+when not defined(WEB):
+    import vm/[errors, faults]
 
 import vm/stack
 import vm/values/types
 import vm/values/value
 
-import vm/values/custom/[vcolor, vcomplex, vlogical, vquantity, vrange, vrational, vregex, vversion]
+import vm/values/custom/[vbinary, vcolor, vcomplex, vlogical, vquantity, vrange, vrational, vregex, vversion]
 
 #=======================================
-# Constants
+# Helpers
 #=======================================
 
-const
-    GMP = defined(GMP)
+template bothNormalIntegers(x, y: Value): bool =
+    x.kind == Integer and y.kind == Integer and x.iKind == NormalInteger and y.iKind == NormalInteger
 
 #=======================================
 # Forward declarations
@@ -46,12 +51,22 @@ proc `==`*(x: ValueArray, y: ValueArray): bool {.inline.} =
         if not (child==y[i]): return false
     return true
 
-when defined(GMP):
-    template toBig(v: untyped): untyped =
-        when defined(WEB):
-            big(v)
-        else:
-            v
+proc sameItems(a, b: ValueArray): bool =
+    ## Check if given blocks have the same contents
+    if a.len != b.len: return false
+
+    for i in 0..a.high:
+        let x {.cursor.} = a[i]
+        let y {.cursor.} = b[i]
+        # (the most common case: without even calling `==`)
+        if x.kind == Integer and bothNormalIntegers(x, y):
+            if x.i != y.i: return false
+        elif not (x == y):
+            return false
+    true
+
+when not defined(WEB):
+    template toBig(v: untyped): untyped = v
 
 #=======================================
 # Methods
@@ -70,6 +85,9 @@ when defined(GMP):
 #  labels: vm, values, enhancement, unit-test
 
 proc `==`*(x: Value, y: Value): bool =
+    if bothNormalIntegers(x, y):
+        return x.i == y.i
+
     const 
         numericKinds = {Integer, Rational, Floating, Quantity}
         errorKinds = {Error, ErrorKind}
@@ -99,17 +117,17 @@ proc `==`*(x: Value, y: Value): bool =
             of Quantity   || Floating  : return x.q == y.f
             of Quantity   || Rational  : return x.q == y.rat
             
-            of BigInteger || BigInteger: (when GMP: return x.bi == y.bi)
+            of BigInteger || BigInteger: return x.bi == y.bi
             
-            of BigInteger || Integer   : (when GMP: return x.bi == toBig(y.i))
+            of BigInteger || Integer   : return x.bi == toBig(y.i)
             of BigInteger || Rational  : return false
-            of BigInteger || Floating  : (when GMP: return x.bi == toBig(int(y.f)))
-            of BigInteger || Quantity  : (when GMP: return x.bi == y.q)
+            of BigInteger || Floating  : return x.bi == y.f
+            of BigInteger || Quantity  : return x.bi == y.q
 
-            of Integer    || BigInteger: (when GMP: return toBig(x.i) == y.bi)
-            of Rational   || BigInteger: (when GMP: return x.rat == toRational(y.bi))
-            of Floating   || BigInteger: (when GMP: return toBig(int(x.f)) == y.bi)
-            of Quantity   || BigInteger: (when GMP: return x.q == y.bi)
+            of Integer    || BigInteger: return toBig(x.i) == y.bi
+            of Rational   || BigInteger: return x.rat == toRational(y.bi)
+            of Floating   || BigInteger: return x.f == y.bi
+            of Quantity   || BigInteger: return x.q == y.bi
 
             of Error      || ErrorKind : return x.err.kind == y.errkind
             of ErrorKind  || Error     : return x.errkind  == y.err.kind
@@ -136,33 +154,30 @@ proc `==`*(x: Value, y: Value): bool =
         of Version:   
             return x.version == y.version
         of Type:   
-            return x.tpKind == y.tpKind and ((x.tpKind == BuiltinType and x.t == y.t) or (x.tpKind == UserType and x.tid == y.tid))
+            return x.tpKind == y.tpKind and ((x.tpKind == BuiltinType and x.t == y.t) or (x.tpKind == UserType and sameUserType(x, y)))
         of Char:   
             return x.c == y.c
         of String, Word, Label, Literal, Attribute, AttributeLabel:
             return x.s == y.s
         of Path, PathLabel, PathLiteral:
             return x.p == y.p
-        of Symbol:
+        of Symbol, SymbolLiteral:
             return x.m == y.m
         of Regex:
             return x.rx == y.rx
         of Binary:
             return x.n == y.n
         of Bytecode:
-            return x.trans[] == y.trans[]
+            return x.trans.constants == y.trans.constants and x.trans.instructions == y.trans.instructions
         of Inline, Block:
-            if x.a.len != y.a.len: 
-                return false
-            for i, child in x.a:
-                if child != y.a[i]: 
-                    return false
-            return true
+            when not defined(WEB): checkNesting()
+            return sameItems(x.a, y.a)
         of Module:
             return x.singleton == y.singleton
         of Range:   
             return x.rng == y.rng
         of Dictionary:
+            when not defined(WEB): checkNesting()
             if x.d.len != y.d.len: 
                 return false
             for k, v in pairs(x.d):
@@ -176,11 +191,12 @@ proc `==`*(x: Value, y: Value): bool =
         of Object:
             if x.magic.fetch(CompareM):
                 mgk(@[x,y]) 
-                return stack.pop().i == 0
+                return stack.pop() == I0
             elif x.magic.fetch(EqualQM):
                 mgk(@[x,y])
                 return isTrue(stack.pop())
             else:
+                when not defined(WEB): checkNesting()
                 if x.o.len != y.o.len: return false
                 if x.proto != y.proto: return false
                 for k,v in pairs(x.o):
@@ -194,20 +210,27 @@ proc `==`*(x: Value, y: Value): bool =
             return x.l == y.l
         of Function:
             if x.fnKind==UserFunction:
-                return x.params == y.params and x.main == y.main and x.exports == y.exports
+                if x.exports.isNil != y.exports.isNil: return false
+                return x.params == y.params and x.main == y.main and (x.exports.isNil or x.exports == y.exports)
             else:
                 return x.action == y.action
         of Method:
-            return x.mparams == y.mparams and x.mmain == y.mmain and x.mdistinct == y.mdistinct and x.mpublic == y.mpublic
+            return x.mparams == y.mparams and x.mmain == y.mmain and x.mdistinct == y.mdistinct and x.mpublic == y.mpublic and x.minline == y.minline
         of Database:
             if x.dbKind != y.dbKind: 
                 return false
-            when defined(SQLITE):
+            when not defined(WEB):
                 if x.dbKind==SqliteDatabase: 
                     return cast[uint](x.sqlitedb) == cast[uint](y.sqlitedb)
-                #elif x.dbKind==MysqlDatabase: return cast[uint](x.mysqldb) == cast[uint](y.mysqldb)
+                elif x.dbKind==PostgresDatabase:
+                    return x.pgdb == y.pgdb
         of Date:
             return x.eobj[] == y.eobj[]
+        of Event:
+            return x.evt.name == y.evt.name
+        of Pointer:
+            when not defined(WEB):
+                return x.pt.address == y.pt.address
         else:   
             return false
 
@@ -254,27 +277,11 @@ proc `==`*(x: Value, y: Value): bool =
 #  and then link the method here :-)
 #  labels: bug,values,open discussion
 
-# TODO(VM/values/comparison) add `<`/`>` support for Binary values
-#  currently, `=` is supported but not `<` and `>`!
-#  Preferrably, the implementation should go to values/custom/vbinary
-#  and then integrate it here.
-#  see also: https://github.com/arturo-lang/arturo/pull/1139
-#  labels: bug,values,easy
-
 # TODO(VM/values/comparison) add `<`/`>` support for Range values
 #  currently, `=` is supported but not `<` and `>`!
 #  Preferrably, the implementation should go to values/custom/vrange
 #  and then integrate it here.
 #  The question is: when is range A smaller than range B? How do other
-#  languages handle this?
-#  see also: https://github.com/arturo-lang/arturo/pull/1139
-#  labels: bug,values,open discussion
-
-# TODO(VM/values/comparison) add `<`/`>` support for Inline values?
-#  currently, `=` is supported but not `<` and `>`!
-#  since Inline values are pretty much identical to Block values - internally -
-#  comparison operators should work for them in an identical fashion.
-#  The question is: when is Inline A smaller than Inline B? How do other
 #  languages handle this?
 #  see also: https://github.com/arturo-lang/arturo/pull/1139
 #  labels: bug,values,open discussion
@@ -285,6 +292,9 @@ proc `==`*(x: Value, y: Value): bool =
 #  labels: enhancement,values,open discussion,unit-test
 
 proc `<`*(x: Value, y: Value): bool {.inline.}=
+    if bothNormalIntegers(x, y):
+        return x.i < y.i
+
     const numericKinds = {Integer, Rational, Floating, Quantity}
 
     if x.kind in numericKinds or y.kind in numericKinds:
@@ -311,17 +321,17 @@ proc `<`*(x: Value, y: Value): bool {.inline.}=
             of Quantity   || Floating  :   return x.q < y.f
             of Quantity   || Rational  :   return x.q < y.rat
             
-            of BigInteger || BigInteger:   (when GMP: return x.bi < y.bi)
+            of BigInteger || BigInteger:   return x.bi < y.bi
             
-            of BigInteger || Integer   :   (when GMP: return x.bi < toBig(y.i))
+            of BigInteger || Integer   :   return x.bi < toBig(y.i)
             of BigInteger || Rational  :   return false
-            of BigInteger || Floating  :   (when GMP: return x.bi < toBig(int(y.f)))
-            of BigInteger || Quantity  :   (when GMP: return x.bi < y.q)
+            of BigInteger || Floating  :   return x.bi < y.f
+            of BigInteger || Quantity  :   return x.bi < y.q
 
-            of Integer    || BigInteger:   (when GMP: return toBig(x.i)      < y.bi)
-            of Rational   || BigInteger:   (when GMP: return x.rat           < toRational(y.bi))
-            of Floating   || BigInteger:   (when GMP: return toBig(int(x.f)) < y.bi)
-            of Quantity   || BigInteger:   (when GMP: return x.q             < y.bi)
+            of Integer    || BigInteger:   return toBig(x.i)      < y.bi
+            of Rational   || BigInteger:   return x.rat           < toRational(y.bi)
+            of Floating   || BigInteger:   return x.f             < y.bi
+            of Quantity   || BigInteger:   return x.q             < y.bi
             else:
                 discard
 
@@ -343,12 +353,14 @@ proc `<`*(x: Value, y: Value): bool {.inline.}=
             return $(x.c) < $(y.c)
         of String, Word, Label, Literal, Attribute, AttributeLabel: 
             return x.s < y.s
+        of Binary:
+            return x.n < y.n
         of Inline, Block: 
             return x.a.len < y.a.len
         of Object:
             if x.magic.fetch(CompareM):
                 mgk(@[x, y]) 
-                return stack.pop().i == -1
+                return stack.pop() < I0
             elif x.magic.fetch(LessQM):
                 mgk(@[x, y])
                 return isTrue(stack.pop())
@@ -360,7 +372,13 @@ proc `<`*(x: Value, y: Value): bool {.inline.}=
         else: 
             return false
 
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.push warning[InvalidCmpOp]: off.}
+
 proc `>`*(x: Value, y: Value): bool {.inline.}=
+    if bothNormalIntegers(x, y):
+        return x.i > y.i
+
     const numericKinds = {Integer, Rational, Floating, Quantity}
 
     if x.kind in numericKinds or y.kind in numericKinds:
@@ -387,17 +405,17 @@ proc `>`*(x: Value, y: Value): bool {.inline.}=
             of Quantity   || Floating  :   return x.q > y.f
             of Quantity   || Rational  :   return x.q > y.rat
             
-            of BigInteger || BigInteger:   (when GMP: return x.bi > y.bi)
+            of BigInteger || BigInteger:   return x.bi > y.bi
             
-            of BigInteger || Integer   :   (when GMP: return x.bi > toBig(y.i))
+            of BigInteger || Integer   :   return x.bi > toBig(y.i)
             of BigInteger || Rational  :   return false
-            of BigInteger || Floating  :   (when GMP: return x.bi > toBig(int(y.f)))
-            of BigInteger || Quantity  :   (when GMP: return x.bi > y.q)
+            of BigInteger || Floating  :   return x.bi > y.f
+            of BigInteger || Quantity  :   return x.bi > y.q
 
-            of Integer    || BigInteger:   (when GMP: return toBig(x.i)      > y.bi)
-            of Rational   || BigInteger:   (when GMP: return x.rat           > toRational(y.bi))
-            of Floating   || BigInteger:   (when GMP: return toBig(int(x.f)) > y.bi)
-            of Quantity   || BigInteger:   (when GMP: return x.q             > y.bi)
+            of Integer    || BigInteger:   return toBig(x.i)      > y.bi
+            of Rational   || BigInteger:   return x.rat           > toRational(y.bi)
+            of Floating   || BigInteger:   return x.f             > y.bi
+            of Quantity   || BigInteger:   return x.q             > y.bi
             else:
                 discard
 
@@ -419,12 +437,14 @@ proc `>`*(x: Value, y: Value): bool {.inline.}=
             return $(x.c) > $(y.c)
         of String, Word, Label, Literal, Attribute, AttributeLabel:   
             return x.s > y.s
+        of Binary:
+            return x.n > y.n
         of Inline, Block:   
             return x.a.len > y.a.len
         of Object:
             if x.magic.fetch(CompareM):
                 mgk(@[x,y]) 
-                return stack.pop().i == 1
+                return stack.pop() > I0
             elif x.magic.fetch(GreaterQM):
                 mgk(@[x,y])
                 return isTrue(stack.pop())
@@ -436,9 +456,13 @@ proc `>`*(x: Value, y: Value): bool {.inline.}=
             return false
 
 proc `<=`*(x: Value, y: Value): bool {.inline.}=
+    if bothNormalIntegers(x, y):
+        return x.i <= y.i
     x < y or x == y
 
 proc `>=`*(x: Value, y: Value): bool {.inline.}=
+    if bothNormalIntegers(x, y):
+        return x.i >= y.i
     x > y or x == y
 
 # TODO(VM/values/comparison) Should we convert `!=` into a template?
@@ -447,6 +471,9 @@ proc `>=`*(x: Value, y: Value): bool {.inline.}=
 
 proc `!=`*(x: Value, y: Value): bool {.inline.}=
     not (x == y)
+
+when (NimMajor, NimMinor, NimPatch) >= (2, 2, 12):
+    {.pop.}
 
 proc cmp*(x: Value, y: Value): int {.inline.}=
     if x < y:

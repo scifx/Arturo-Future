@@ -19,16 +19,19 @@ when defined(posix):
 when defined(windows):
     import osproc
 
-when defined(WEBVIEW):
-    import std/json
+when defined(UI):
+    import asyncdispatch, std/json
 
-    import extras/webview
+    import extras/[uiticker, webview]
     when defined(macosx):
         import extras/menubar
     import helpers/jsonobject
+    import helpers/parallelism
     import helpers/url
     import helpers/windows
+    import vm/checks
     import vm/values/value
+    import vm/values/custom/[verror, vsymbol]
 
     export webview
 
@@ -36,7 +39,7 @@ when defined(WEBVIEW):
 # Types
 #=======================================
 
-when defined(WEBVIEW):
+when defined(UI):
     type
         WebviewCallKind* = enum
             FunctionCall,
@@ -50,7 +53,7 @@ when defined(WEBVIEW):
 # Variables
 #=======================================
 
-when defined(WEBVIEW):
+when defined(UI):
     var
         mainWebview* {.global.}      : Webview
         mainCallHandler* {.global.}  : WebviewCallHandler
@@ -59,7 +62,7 @@ when defined(WEBVIEW):
 # Forward declarations
 #=======================================
 
-when defined(WEBVIEW):
+when defined(UI):
     proc getWindow*(w: Webview): Window 
 
 #=======================================
@@ -206,7 +209,7 @@ proc openChromeWindow*(port: int, flags: seq[string] = @[]) =
             # no meaningful way to open a browser window here
             discard
 
-when defined(WEBVIEW):
+when defined(UI):
 
     proc normalizeWebviewNewlines*(html: string): string =
         ## WebView2 + `{...}` curly strings on Windows inject CR LF.
@@ -320,10 +323,38 @@ when defined(WEBVIEW):
         if topmost or borderless:
             result.getWindow().topmost()
 
-    proc show*(w: Webview) =
-        # A webview is just a window + a page. No dummy File/Share bar —
-        # that leftover test menu was Windows-only and every Share item
-        # collapsed onto the last callback.
+    var pumpingScheduler {.global.} = false
+
+    proc uiTick() {.cdecl.} =
+        # keeps Arturo's async machinery (tasks, events, timers...)
+        # going, while the webview's event loop is running - since
+        # otherwise, nothing would run it until the window is closed
+        if pumpingScheduler or not onMainFiber():
+            return
+        if readyLen() == 0 and not hasPendingOperations():
+            return
+
+        pumpingScheduler = true
+        try:
+            pumpScheduler(0)
+        except VError as e:
+            showError(e)
+        except CatchableError, Defect:
+            showError(VError(getCurrentException()))
+        finally:
+            pumpingScheduler = false
+
+    proc show*(w: Webview, menus: seq[Menu] = @[]) =
+        # A webview is just a window + a page. No dummy File/Share bar.
+        if menus.len > 0:
+            w.getWindow().setMenus(menus)
+        else:
+            when defined(macosx):
+                # the standard macOS menus (app, Edit, View, Window, Help)
+                # - without an Edit menu, e.g. copy/paste don't work
+                generateDefaultMainMenu()
+
+        startUiTicker(10, uiTick)
         discard webview_run(w)
         discard webview_destroy(w)
 
@@ -332,3 +363,41 @@ when defined(WEBVIEW):
 
     proc getWindow*(w: Webview): Window =
         webview_get_window(w)
+
+    proc isSeparator(v: Value): bool =
+        v.kind == Symbol and v.m == doubleminus
+
+    # a block made only of label/block pairs (and separators)
+    # is a submenu; any other block is the code to run
+    proc isSubmenu(blk: Value): bool =
+        if blk.a.len == 0: return false
+        var i = 0
+        while i < blk.a.len:
+            if blk.a[i].isSeparator:
+                i += 1
+            elif blk.a[i].kind == String and i + 1 < blk.a.len and blk.a[i+1].kind == Block:
+                i += 2
+            else:
+                return false
+        true
+
+    proc toMenu*(title: string, items: Value, action: proc (code: Value): MenuAction): Menu =
+        ## a menu out of given block of items: label/block pairs - with each
+        ## block being either a submenu or the code to run (through `action`)
+        ## - and `--` for separators
+        result = newMenu(title)
+        var i = 0
+        while i < items.a.len:
+            let item = items.a[i]
+            if item.isSeparator:
+                discard result.addSeparator()
+                i += 1
+            elif item.kind == String and i + 1 < items.a.len and items.a[i+1].kind == Block:
+                let content = items.a[i+1]
+                if content.isSubmenu:
+                    discard result.addSubmenu(item.s, toMenu(item.s, content, action))
+                else:
+                    discard result.addItem(item.s, action(content))
+                i += 2
+            else:
+                showWrongValueAttrTypeError("webview", "menu", item, "a :string label followed by a :block - or -- for a separator")

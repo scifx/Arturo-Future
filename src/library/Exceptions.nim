@@ -26,6 +26,25 @@ import vm/errors
 import vm/values/custom/verror
 
 #=======================================
+# Helpers
+#=======================================
+
+template execCatchable(action: Value) =
+    ## Execute given action, so that whatever goes wrong
+    ## can be caught
+    when defined(WEB):
+        # (what JavaScript itself throws is not one of our errors
+        # - e.g. when it runs out of stack: so, turn it into one)
+        try:
+            execUnscoped(action)
+        except Exception:
+            raise
+        except:
+            raise VError(kind: VMErr, msg: getCurrentExceptionMsg())
+    else:
+        execUnscoped(action)
+
+#=======================================
 # Definitions
 #=======================================
 
@@ -48,7 +67,7 @@ proc defineModule*(moduleName: string) =
         rule        = PrefixPrecedence,
         description = "throw an error with given message",
         args        = {
-            "message": {String, ErrorKind}
+            "message": {String, ErrorKind, Error}
         },
         attrs       = {
             "as": ({ErrorKind}, "consider the error as one of given subtype")
@@ -57,7 +76,7 @@ proc defineModule*(moduleName: string) =
         example     = """
             err: try -> throw "Page not found"
             err\kind
-            ; => Generic Error
+            ; => Runtime Error
             err\message
             ; => Page not found
 
@@ -78,12 +97,20 @@ proc defineModule*(moduleName: string) =
             ; => 404: Page not Found
             err\message
             ; => 404: Page not Found
+            ..........
+            ; throw an error we've caught, once again
+            ; (it still points to where it originally came from)
+            err: try -> riskyAction
+            cleanUp
+            if error? err -> throw err
         """:
             #=======================================================
             let kind: VErrorKind = if checkAttr "as":
                 aAs.errKind
             elif xkind == ErrorKind:
                 x.errKind
+            elif xKind == Error:
+                x.err.kind
             else:
                 RuntimeErr
 
@@ -92,7 +119,14 @@ proc defineModule*(moduleName: string) =
                 error.msg = x.s
             elif xkind == ErrorKind:
                 error.msg = x.errkind.label
+            else:
+                # an error we've already caught: keep
+                # pointing to where it initially came from
+                error.msg = x.err.msg
+                error.hint = x.err.hint
+                error.context = x.err.context
 
+            captureContext(error)
             raise error 
 
     # TODO(Exceptions/throws?) rename function?
@@ -123,10 +157,21 @@ proc defineModule*(moduleName: string) =
             ; => true
         """:
             #=======================================================
+            let callerLine = CurrentLine
+            let stop = SP
             try:
-                execUnscoped(x)
+                execCatchable(x)
+                # (whatever the action gave is not our result)
+                dropUntil(stop)
                 push(VFALSE)
+            except ReturnTriggered, BreakTriggered, ContinueTriggered:
+                raise
             except CatchableError, Defect, VError:
+                CurrentLine = callerLine
+                dropUntil(stop)
+                # (the action may have also taken something that was there
+                # before it: whoever called us, counts on finding one value more)
+                while SP < stop: push(VNULL)
                 push(VTRUE)
 
     builtin "try",
@@ -155,30 +200,41 @@ proc defineModule*(moduleName: string) =
             f: $[][ throw "some error" ]
             g: $[][ return "hi" ]
             
-            (genericError = err: <= try -> val: f)?
-                -> print err
+            (error? err: <= try -> val: f)?
+                -> print err\message
                 -> print val
-            ; => Generic Error: some error
+            ; some error
 
-            (genericError = err: <= try -> val: g)?
+            (error? err: <= try -> val: g)?
+                -> print err\message
                 -> print err
                 -> print val
             ; => hi
         """:
             #=======================================================
             let verbose = hadAttr "verbose" 
+            let callerLine = CurrentLine
+            let stop = SP
             try:
-                execUnscoped(x)
+                execCatchable(x)
+                # (whatever the action gave is not our result)
+                dropUntil(stop)
                 push(VNULL)
+            except ReturnTriggered, BreakTriggered, ContinueTriggered:
+                raise
             except VError as e:
+                CurrentLine = callerLine
+                dropUntil(stop)
                 push newError(e)
                 if verbose:
                     showError(e)
             except CatchableError, Defect:
-                let e = getCurrentException()
+                let e = toVError(getCurrentException())
+                CurrentLine = callerLine
+                dropUntil(stop)
                 push newError(e)
                 if verbose:
-                    showError(VError(e))
+                    showError(e)
 
     #----------------------------
     # Constants
@@ -199,6 +255,11 @@ proc defineModule*(moduleName: string) =
         description = "a conversion error":
             newErrorKind(ConversionErr)
     
+    constant "databaseError",
+        alias       = unaliased,
+        description = "a database error":
+            newErrorKind(DatabaseErr)
+
     constant "indexError",
         alias       = unaliased,
         description = "an index error":
@@ -214,10 +275,20 @@ proc defineModule*(moduleName: string) =
         description = "a name error":
             newErrorKind(NameErr)
 
+    constant "networkError",
+        alias       = unaliased,
+        description = "a network error":
+            newErrorKind(NetworkErr)
+
     constant "packageError",
         alias       = unaliased,
         description = "a package error":
             newErrorKind(PackageErr)
+
+    constant "parseError",
+        alias       = unaliased,
+        description = "a parse error":
+            newErrorKind(ParseErr)
     
     constant "runtimeError",
         alias       = unaliased,

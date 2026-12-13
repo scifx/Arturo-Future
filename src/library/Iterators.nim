@@ -32,7 +32,7 @@ when not defined(WEB):
     import asyncdispatch
     import times
     import helpers/parallelism as ParallelismHelper
-    import vm/values/custom/[vtask, verror]
+    import vm/values/custom/[vtask]
 
 import helpers/dictionaries
 import helpers/iteratorstate
@@ -72,6 +72,26 @@ type IterCap* = enum
 # Low-level loop primitives
 #---------------------------------------
 
+template setIterSym(id: int32, v: Value) =
+    ## Set an iteration variable, by symbol id
+    Syms.setById(id, v)
+
+proc inScope(body: Value): Value =
+    ## `.scoped`: for the loop itself, it's just a body like any other
+    newBlock(@[newWord("do"), newAttribute("scoped"), body])
+
+template evalIteratorBodyIfNeeded() {.dirty.} =
+    ## Whenever what we have cannot simply be used for all iterations:
+    ## process the body - unless it just has paths that have to be
+    ## checked every time, and they still are what they were
+    if not preevaledHasPaths or not preevaled.isUpToDate():
+        (preevaled, preevaledReusable) =
+            if unlikely(inOwnScope): evalIteratorBody(inScope(z), y, withIndex)
+            else: evalIteratorBody(z, y, withIndex)
+        preevaledHasPaths = preevaledReusable and preevaled.trackedPaths.len > 0
+        if preevaledHasPaths:
+            preevaledReusable = false
+
 template iteratorLoop(justLiteral: bool, forever: bool, before: untyped, body: untyped) {.dirty.} =
     var keepGoing {.inject, used.}: bool = true
     when forever:
@@ -107,7 +127,10 @@ template prepareRange(rng: VRange) {.dirty.} =
     let collectionLen = rng.len
 
 template prepareBlock(blk: ValueArray) {.dirty.} =
-    let collectionLen = blk.len
+    # The block may be changed in place while we go through it:
+    # items added to it are not visited & if it gets shorter, we stop there
+    let startLen = blk.len
+    template collectionLen(): int = min(startLen, blk.len)
 
 template iterateRangeWithLiteral(
     rng: VRange,
@@ -117,32 +140,38 @@ template iterateRangeWithLiteral(
     doAction: untyped
 ) {.dirty.} =
     prepareRange(rng)
-    prepareLeaklessOne(lit)
+    # resolved once, for the whole loop
+    let iterLitId = symId(lit)
+    prepareLeaklessOne(iterLitId)
 
     when cap:
         var captured: Value
 
-    iteratorLoop(justLiteral=true, inf):
-        var jr = rng.start
-    do:
-        when cap:
-            captured =
-                if likely(numeric): Value(kind: Integer, iKind: NormalInteger, i: jr)
-                else: newChar(char(jr))
+    # whatever happens in there (`break`, `return`, an error, or us
+    # returning early), the variables we have used get restored
+    try:
+        iteratorLoop(justLiteral=true, inf):
+            var jr = rng.start
+        do:
+            when cap:
+                captured =
+                    if likely(numeric): newInteger(jr)
+                    else: newChar(char(jr))
 
-            jr += step
+                jr += step
             
-            Syms[lit] = captured
-        else:
-            Syms[lit] = 
-                if likely(numeric): Value(kind: Integer, iKind: NormalInteger, i: jr)
-                else: newChar(char(jr))
-            jr += step
+                setIterSym(iterLitId, captured)
+            else:
+                setIterSym(iterLitId, (if likely(numeric): newInteger(jr) else: newChar(char(jr))))
+                jr += step
 
-        execUnscoped(preevaled)
-        doAction
-
-    finalizeLeaklessOne()
+            if unlikely(preevaled.isNil or not preevaledReusable):
+                evalIteratorBodyIfNeeded()
+            let blockStop {.inject, used.} = SP
+            execUnscoped(preevaled)
+            doAction
+    finally:
+        finalizeLeaklessOne()
 
 template iterateBlockWithLiteral(
     blk: ValueArray,
@@ -152,25 +181,33 @@ template iterateBlockWithLiteral(
     doAction: untyped
 ) {.dirty.} =
     prepareBlock(blk)
-    prepareLeaklessOne(lit)
+    # resolved once, for the whole loop
+    let iterLitId = symId(lit)
+    prepareLeaklessOne(iterLitId)
 
     when cap:
         var captured: Value
 
-    iteratorLoop(justLiteral=true, inf):
-        discard
-    do:
-        when cap:
-            captured = blk[indx]
+    # whatever happens in there (`break`, `return`, an error, or us
+    # returning early), the variables we have used get restored
+    try:
+        iteratorLoop(justLiteral=true, inf):
+            discard
+        do:
+            when cap:
+                captured = blk[indx]
             
-            Syms[lit] = captured
-        else:
-            Syms[lit] = blk[indx]
+                setIterSym(iterLitId, captured)
+            else:
+                setIterSym(iterLitId, blk[indx])
 
-        execUnscoped(preevaled)
-        doAction
-
-    finalizeLeaklessOne()
+            if unlikely(preevaled.isNil or not preevaledReusable):
+                evalIteratorBodyIfNeeded()
+            let blockStop {.inject, used.} = SP
+            execUnscoped(preevaled)
+            doAction
+    finally:
+        finalizeLeaklessOne()
 
 template iterateRangeWithParams(
     rng: VRange,
@@ -182,7 +219,9 @@ template iterateRangeWithParams(
     doAction: untyped
 ) {.dirty.} =
     prepareRange(rng)
-    prepareLeakless(prm)
+    # resolved once, for the whole loop
+    let iterPrmIds = symIds(prm)
+    prepareLeakless(iterPrmIds)
 
     let argsLen = 
         if idx: prm.len-1
@@ -199,52 +238,56 @@ template iterateRangeWithParams(
     when cap:
         var captured: ValueArray
 
-    iteratorLoop(justLiteral=false, inf):
-        var jr = rng.start
-    do:
-        when cap:
-            captured = newSeq[Value](loopStep)
-            var k = indx
-            var cnt = 0
-            while k < indx+loopStep:
-                captured[cnt] = 
-                    if likely(numeric): Value(kind: Integer, iKind: NormalInteger, i: jr)
-                    else: newChar(char(jr))
-                jr += step
-                k += 1
-                cnt += 1
-            
-        var ip = 0
-        if idx:
-            Syms[prm[ip]] = Value(kind: Integer, iKind: NormalInteger, i: run)
-            inc ip
-
-        when rll:
-            if not rollingRight:
-                Syms[prm[ip]] = res
-                inc ip
-
-        if argsLen > 0:
+    # whatever happens in there (`break`, `return`, an error, or us
+    # returning early), the variables we have used get restored
+    try:
+        iteratorLoop(justLiteral=false, inf):
+            var jr = rng.start
+        do:
             when cap:
-                for capt in captured:
-                    Syms[prm[ip]] = capt
-                    inc ip
-            else:
-                for i in indx..indx+loopStep-1:     
-                    Syms[prm[ip]] =                   
-                        if likely(numeric): Value(kind: Integer, iKind: NormalInteger, i: jr)
+                captured = newSeq[Value](loopStep)
+                var k = indx
+                var cnt = 0
+                while k < indx+loopStep:
+                    captured[cnt] = 
+                        if likely(numeric): newInteger(jr)
                         else: newChar(char(jr))
                     jr += step
+                    k += 1
+                    cnt += 1
+            
+            var ip = 0
+            if idx:
+                setIterSym(iterPrmIds[ip], newInteger(run))
+                inc ip
+
+            when rll:
+                if not rollingRight:
+                    setIterSym(iterPrmIds[ip], res)
                     inc ip
 
-        when rll:
-            if rollingRight:
-                Syms[prm[ip]] = res
+            if argsLen > 0:
+                when cap:
+                    for capt in captured:
+                        setIterSym(iterPrmIds[ip], capt)
+                        inc ip
+                else:
+                    for i in indx..indx+loopStep-1:     
+                        setIterSym(iterPrmIds[ip], (if likely(numeric): newInteger(jr) else: newChar(char(jr))))
+                        jr += step
+                        inc ip
 
-        execUnscoped(preevaled)
-        doAction
+            when rll:
+                if rollingRight:
+                    setIterSym(iterPrmIds[ip], res)
 
-    finalizeLeakless()
+            if unlikely(preevaled.isNil or not preevaledReusable):
+                evalIteratorBodyIfNeeded()
+            let blockStop {.inject, used.} = SP
+            execUnscoped(preevaled)
+            doAction
+    finally:
+        finalizeLeakless()
 
 template iterateBlockWithParams(
     blk: ValueArray,
@@ -256,7 +299,9 @@ template iterateBlockWithParams(
     doAction: untyped
 ) {.dirty.} =
     prepareBlock(blk)
-    prepareLeakless(prm)
+    # resolved once, for the whole loop
+    let iterPrmIds = symIds(prm)
+    prepareLeakless(iterPrmIds)
 
     let argsLen = 
         if idx: prm.len-1
@@ -273,42 +318,48 @@ template iterateBlockWithParams(
     when cap:
         var captured: ValueArray
 
-    iteratorLoop(justLiteral=false, inf):
-        discard
-    do:
-        when cap:
-            captured = blk[indx..indx+loopStep-1]
+    # whatever happens in there (`break`, `return`, an error, or us
+    # returning early), the variables we have used get restored
+    try:
+        iteratorLoop(justLiteral=false, inf):
+            discard
+        do:
+            when cap:
+                captured = blk[indx..indx+loopStep-1]
             
-        var ip = 0
-        if idx:
-            Syms[prm[ip]] = Value(kind: Integer, iKind: NormalInteger, i: run)
-            inc ip
-
-        when rll:
-            if not rollingRight:
-                Syms[prm[ip]] = res
+            var ip = 0
+            if idx:
+                setIterSym(iterPrmIds[ip], newInteger(run))
                 inc ip
 
-        if argsLen > 0:
-            when cap:
-                for capt in captured:
-                    Syms[prm[ip]] = capt
+            when rll:
+                if not rollingRight:
+                    setIterSym(iterPrmIds[ip], res)
                     inc ip
-            else:
-                var j = indx
-                while j < indx+loopStep:
-                    Syms[prm[ip]] = blk[j]
-                    inc ip
-                    inc j
 
-        when rll:
-            if rollingRight:
-                Syms[prm[ip]] = res
+            if argsLen > 0:
+                when cap:
+                    for capt in captured:
+                        setIterSym(iterPrmIds[ip], capt)
+                        inc ip
+                else:
+                    var j = indx
+                    while j < indx+loopStep:
+                        setIterSym(iterPrmIds[ip], blk[j])
+                        inc ip
+                        inc j
 
-        execUnscoped(preevaled)
-        doAction
+            when rll:
+                if rollingRight:
+                    setIterSym(iterPrmIds[ip], res)
 
-    finalizeLeakless()
+            if unlikely(preevaled.isNil or not preevaledReusable):
+                evalIteratorBodyIfNeeded()
+            let blockStop {.inject, used.} = SP
+            execUnscoped(preevaled)
+            doAction
+    finally:
+        finalizeLeakless()
 
 #---------------------------------------
 # Iterator-object loop primitives
@@ -329,21 +380,25 @@ template iterateIteratorWithLiteral(
     var indx = 0
     var run = 0
     var iterValue: Value
-    while keepGoing and nextIteratorValue(itr, iterValue):
-        handleBranching:
-            when cap:
-                captured = iterValue
-                Syms[lit] = captured
-            else:
-                Syms[lit] = iterValue
+    try:
+        while keepGoing and nextIteratorValue(itr, iterValue):
+            handleBranching:
+                when cap:
+                    captured = iterValue
+                    Syms[lit] = captured
+                else:
+                    Syms[lit] = iterValue
 
-            execUnscoped(preevaled)
-            doAction
-        do:
-            run += 1
-            inc indx
-
-    finalizeLeaklessOne()
+                if unlikely(preevaled.isNil or not preevaledReusable):
+                    evalIteratorBodyIfNeeded()
+                let blockStop {.inject, used.} = SP
+                execUnscoped(preevaled)
+                doAction
+            do:
+                run += 1
+                inc indx
+    finally:
+        finalizeLeaklessOne()
 
 template iterateIteratorWithParams(
     itr: Value,
@@ -373,53 +428,57 @@ template iterateIteratorWithParams(
     var keepGoing {.inject, used.}: bool = true
     var indx = 0
     var run = 0
-    while keepGoing:
-        var chunk: ValueArray = @[]
-        var item: Value
-        var fetched = 0
+    try:
+        while keepGoing:
+            var chunk: ValueArray = @[]
+            var item: Value
+            var fetched = 0
 
-        while fetched < loopStep and nextIteratorValue(itr, item):
-            chunk.add(item)
-            inc fetched
+            while fetched < loopStep and nextIteratorValue(itr, item):
+                chunk.add(item)
+                inc fetched
 
-        if fetched < loopStep:
-            break
+            if fetched < loopStep:
+                break
 
-        when cap:
-            captured = chunk
+            when cap:
+                captured = chunk
 
-        var ip = 0
-        if idx:
-            Syms[prm[ip]] = Value(kind: Integer, iKind: NormalInteger, i: run)
-            inc ip
-
-        when rll:
-            if not rollingRight:
-                Syms[prm[ip]] = res
+            var ip = 0
+            if idx:
+                Syms[prm[ip]] = newInteger(run)
                 inc ip
 
-        if argsLen > 0:
-            when cap:
-                for capt in captured:
-                    Syms[prm[ip]] = capt
-                    inc ip
-            else:
-                for current in chunk:
-                    Syms[prm[ip]] = current
+            when rll:
+                if not rollingRight:
+                    Syms[prm[ip]] = res
                     inc ip
 
-        when rll:
-            if rollingRight:
-                Syms[prm[ip]] = res
+            if argsLen > 0:
+                when cap:
+                    for capt in captured:
+                        Syms[prm[ip]] = capt
+                        inc ip
+                else:
+                    for current in chunk:
+                        Syms[prm[ip]] = current
+                        inc ip
 
-        handleBranching:
-            execUnscoped(preevaled)
-            doAction
-        do:
-            run += 1
-            indx += loopStep
+            when rll:
+                if rollingRight:
+                    Syms[prm[ip]] = res
 
-    finalizeLeakless()
+            handleBranching:
+                if unlikely(preevaled.isNil or not preevaledReusable):
+                    evalIteratorBodyIfNeeded()
+                let blockStop {.inject, used.} = SP
+                execUnscoped(preevaled)
+                doAction
+            do:
+                run += 1
+                indx += loopStep
+    finally:
+        finalizeLeakless()
 
 #---------------------------------------
 # Iteration setup
@@ -433,14 +492,63 @@ template fetchParamsBlock() {.dirty.} =
             item.requireValue({Literal, Word})
             params.add(item.s)
 
+proc evalIteratorBody(body: Value, params: Value, withIndex: Value): (Translation, bool) =
+    ## Iterator variables named after an existing function
+    ## should shadow it within the body - as function params do:
+    ## so, while compiling, we hide any such function
+    ##
+    ## Also returns whether the translation can be reused for all
+    ## iterations (it can't, if e.g. it contains a method call
+    ## on one of the iterator variables)
+    if body.kind == Bytecode:
+        return (body.trans, true)
+
+    if not body.cachedTrans.isNil and body.cachedTrans.isUpToDate():
+        return (body.cachedTrans, true)
+
+    var hidden: seq[(string, Value)]
+
+    template hide(v: Value) =
+        if v.kind in {Literal, Word}:
+            if (let sym = Syms.getOrDefault(v.s, nil); not sym.isNil and sym.kind == Function):
+                hidden.add((v.s, sym))
+                Syms.del(v.s)
+
+    if not withIndex.isNil: hide(withIndex)
+    if params.kind == Block:
+        for v in params.a: hide(v)
+    else:
+        hide(params)
+
+    if hidden.len == 0:
+        return doEvalAndCheckSafety(body)
+
+    try:
+        result = doEvalAndCheckSafety(body)
+    finally:
+        for (name, sym) in hidden:
+            Syms[name] = sym
+
 template prepareIteration(doesAcceptLiterals=true) {.dirty.} =
-    let preevaled {.used.} = evalOrGet(z)
+    var inOwnScope {.used.} = false
     let withIndex: Value = 
-        if checkAttr("with"):
-            aWith
+        if unlikely(Attrs.len > 0):
+            if checkAttr("with"):
+                inOwnScope = hadAttr("scoped")
+                aWith
+            else:
+                inOwnScope = hadAttr("scoped")
+                nil
         else: 
             nil
     let hasIndex = not withIndex.isNil
+    # the body is processed lazily, right before the first iteration:
+    # that is, with the iterator variables already set - just like a
+    # function's body is processed on its first call, with its params
+    # set (e.g. `x\method` can then be recognized as a method call)
+    var preevaled {.used.}: Translation = nil
+    var preevaledReusable {.used.} = true
+    var preevaledHasPaths {.used.} = false
     var iterable{.cursor.} = x
 
     when doesAcceptLiterals:
@@ -450,28 +558,42 @@ template prepareIteration(doesAcceptLiterals=true) {.dirty.} =
             iterable = InPlaced
 
 template fetchIterableRange() {.dirty.} =
-    var rang = iterable.rng
+    var rang =
+        if iterable.kind == Range: iterable.rng
+        else: VRange(start: 1, stop: iterable.i, step: 1, infinite: false, numeric: true, forward: true)
 
 template fetchIterableItems(doesAcceptLiterals=true, defaultReturn: untyped) {.dirty.} =
-    var blo = 
-        case iterable.kind:
-            of Block,Inline:
-                #cleanedBlockValuesCopy(iterable)
-                iterable.a
-            of Dictionary:
-                iterable.d.flattenedDictionary()
-            of Object:
-                iterable.o.flattenedObject()
-            of String:
-                var acc = newSeqOfCap[Value](iterable.s.len)
-                for r in runes(iterable.s): acc.add(newChar(r))
-                acc
-            of Integer:
-                var acc = newSeqOfCap[Value](iterable.i)
-                for i in 1..iterable.i: acc.add(newInteger(i))
-                acc
-            else: # won't ever reach here
-                @[VNULL]
+    # Blocks are iterated in place (no copy of their items): `bloHold`
+    # keeps the value alive, and `blo` is a view over its items.
+    # For anything else, the items are created here, in `bloOwned`
+    let bloHold {.used.}: Value = iterable
+    var bloOwned: ValueArray
+    var bloPtr: ptr ValueArray
+    case iterable.kind:
+        of Block,Inline:
+            bloPtr = addr bloHold.a
+        of Dictionary:
+            bloOwned = iterable.d.flattenedDictionary()
+            bloPtr = addr bloOwned
+        of Object:
+            bloOwned = objectItems(iterable)
+            bloPtr = addr bloOwned
+        of String:
+            bloOwned = newSeqOfCap[Value](iterable.s.len)
+            for r in runes(iterable.s): bloOwned.add(newChar(r))
+            bloPtr = addr bloOwned
+        of Integer:
+            bloOwned = newSeqOfCap[Value](iterable.i)
+            for i in 1..iterable.i: bloOwned.add(newInteger(i))
+            bloPtr = addr bloOwned
+        of Binary:
+            bloOwned = newSeqOfCap[Value](iterable.n.len)
+            for b in iterable.n: bloOwned.add(newInteger(int(b)))
+            bloPtr = addr bloOwned
+        else: # won't ever reach here
+            bloOwned = @[VNULL]
+            bloPtr = addr bloOwned
+    template blo(): untyped = bloPtr[]
 
     if blo.len == 0 and (when declared(hasSeed): not hasSeed else: true):
         when not (defaultReturn is typeof(nil)):
@@ -571,7 +693,7 @@ template iterateIterator(withCap:bool, withCounter:bool, rolling:bool, act: unty
 # Parallel iteration helpers
 #---------------------------------------
 
-template fetchIterableItemsForParallel(defaultReturn: untyped) {.dirty.} =
+template fetchIterableItemsForParallel(defaultReturn: untyped) {.dirty, used.} =
     ## Materialize any supported iterable kind (incl. Range) into a
     ## flat `ValueArray` named `blo`. Used by the parallel iteration
     ## path, which spawns one fiber per item and so doesn't benefit
@@ -581,9 +703,10 @@ template fetchIterableItemsForParallel(defaultReturn: untyped) {.dirty.} =
             of Block,Inline:    iterable.a
             of Range:           toSeq(iterable.rng.items)
             of Dictionary:      iterable.d.flattenedDictionary()
-            of Object:          iterable.o.flattenedObject()
+            of Object:          objectItems(iterable)
             of String:          toSeq(runes(iterable.s)).map((w) => newChar(w))
             of Integer:         (toSeq(1..iterable.i)).map((w) => newInteger(w))
+            of Binary:          iterable.n.map((w) => newInteger(int(w)))
             else:               @[]
 
     if blo.len == 0:
@@ -591,7 +714,7 @@ template fetchIterableItemsForParallel(defaultReturn: untyped) {.dirty.} =
             pushResult(defaultReturn)
         return
 
-template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.dirty.} =
+template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.dirty, used.} =
     ## Parallel sibling of `iterateBlock`. One fiber per item, sliding
     ## window (`.parallel: N`), drains in input order. Resolved value
     ## pushed before `act` (mirrors sync convention).
@@ -601,7 +724,7 @@ template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.di
         var captured: Value
 
     if unlikely(yKind != Literal):
-        Error_OperationNotPermitted("`.parallel` requires a single literal param (e.g. `'x`)")
+        Error_InvalidValue(currentBuiltinName, ".parallel", Dumper(y), "a single :literal parameter, e.g. `'x`")
 
     let pName = y.s
     let pIdxName =
@@ -610,8 +733,9 @@ template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.di
     let pBody = z.a
     let pCap =
         if aParallel.kind == Integer:
+            requireNormalInteger(aParallel)
             if aParallel.i < 1:
-                Error_OperationNotPermitted("`.parallel:` expects a positive integer")
+                Error_InvalidValue(currentBuiltinName, ".parallel:", Dumper(aParallel), "a positive :integer")
             aParallel.i
         else:
             blo.len
@@ -640,12 +764,11 @@ template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.di
                 pSlot = VNULL
             else:
                 pT.tsk.state = taskFailed
-                pSlot =
-                    if pe of VError: newError(VError(pe))
-                    else:            newError(RuntimeErr, pe.msg)
+                pSlot = ParallelismHelper.newTaskError(pe)
         when withCap:
             captured = blo[pDrain]
         let preSP = SP
+        let blockStop {.inject, used.} = preSP
         push(pSlot)
         # Aliases so sync `act` can reference indx/keepGoing.
         let indx {.inject, used.} = pDrain
@@ -657,11 +780,11 @@ template parallelIterateBlock(withCap:bool, withCounter:bool, act: untyped) {.di
             cntr += 1
         pDrain += 1
 
-template parallelShortCircuit(answerOnHit: Value, defaultAnswer: Value, hitWhen: untyped) {.dirty.} =
+template parallelShortCircuit(answerOnHit: Value, defaultAnswer: Value, hitWhen: untyped) {.dirty, used.} =
     ## Used by `every?.parallel` / `some?.parallel`. First fiber whose
     ## body matches `hitWhen` decides; remaining fibers cancelled.
     if unlikely(yKind != Literal):
-        Error_OperationNotPermitted("`.parallel` requires a single literal param (e.g. `'x`)")
+        Error_InvalidValue(currentBuiltinName, ".parallel", Dumper(y), "a single :literal parameter, e.g. `'x`")
 
     let pName = y.s
     let pIdxName =
@@ -670,8 +793,9 @@ template parallelShortCircuit(answerOnHit: Value, defaultAnswer: Value, hitWhen:
     let pBody = z.a
     let pCap =
         if aParallel.kind == Integer:
+            requireNormalInteger(aParallel)
             if aParallel.i < 1:
-                Error_OperationNotPermitted("`.parallel:` expects a positive integer")
+                Error_InvalidValue(currentBuiltinName, ".parallel:", Dumper(aParallel), "a positive :integer")
             aParallel.i
         else:
             blo.len
@@ -743,12 +867,12 @@ template runParallelBranch(
     parallelInit: untyped,
     parallelAct: untyped,
     parallelPost: untyped
-) {.dirty.} =
+) {.dirty, used.} =
     ## `.parallel` attr handler. Validates, runs init → spawn/drain → post.
     when not defined(WEB):
         if not aParallel.isNil:
             if aParallel.kind notin tParallel:
-                Error_OperationNotPermitted("`.parallel` expects a logical flag or a positive integer")
+                Error_InvalidValue(currentBuiltinName, ".parallel:", Dumper(aParallel), ":logical or a positive :integer")
             if iteratorMode:
                 Error_OperationNotPermitted("`.parallel` is not supported for :iterator sources yet; iterate synchronously or materialize first")
             fetchIterableItemsForParallel(itDefVal)
@@ -932,7 +1056,7 @@ template doIterate(
             itAct
 
         itPost
-    elif iterable.kind==Range:
+    elif iterable.kind==Range or (iterable.kind==Integer and iterable.iKind==NormalInteger and iterable.i >= 1):
         fetchIterableRange()
         let sourceLen {.inject, used.} = rang.len
         template reverseSrc() {.inject, used.} =
@@ -952,9 +1076,10 @@ template doIterate(
             itDefVal
         let sourceLen {.inject, used.} = blo.len
         template reverseSrc() {.inject, used.} =
-            blo = blo.reversed()
+            bloOwned = blo.reversed()
+            bloPtr = addr bloOwned
         template tailFrom(idx: int): ValueArray {.inject, used.} =
-            blo[idx..^1]
+            (if idx < blo.len: blo[idx..^1] else: @[])
         template firstSrcElem(): Value {.inject, used.} =
             blo[0]
 
@@ -1288,7 +1413,8 @@ proc defineModule*(moduleName: string) =
         attrs       = {
             "with"          : ({Literal}, "use given index"),
             "descending"    : ({Logical}, "sort in descending order"),
-            "parallel"      : ({Logical,Integer}, "extract sort keys concurrently; integer caps the number of in-flight fibers")
+            "parallel"      : ({Logical,Integer}, "extract sort keys concurrently; integer caps the number of in-flight fibers"),
+            "scoped"        : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -1304,11 +1430,11 @@ proc defineModule*(moduleName: string) =
             if hadAttr("descending"):
                 useOrder = SortOrder.Descending
 
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
             doIterate({AcceptsLit, WithCap}, false, newBlock()):
                 var unsorted: seq[(ValueArray,Value)]
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
 
                 when captured is ValueArray:
                     unsorted.add((captured, popped))
@@ -1345,7 +1471,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"  : ({Literal},"use given index"),
-            "value" : ({Logical},"also include condition values")
+            "value" : ({Logical},"also include condition values"),
+            "scoped": ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -1370,7 +1497,7 @@ proc defineModule*(moduleName: string) =
                 var state: Value = VNULL # important
                 var currentSet: ValueArray
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
                 if popped != state:
                     if len(currentSet)>0:
                         if showValue: res.add(newBlock(@[state, newBlock(currentSet)]))
@@ -1398,7 +1525,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"  : ({Literal},"use given index"),
-            "value" : ({Logical},"also include condition values")
+            "value" : ({Logical},"also include condition values"),
+            "scoped": ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -1430,7 +1558,7 @@ proc defineModule*(moduleName: string) =
                 var res: ValueArray
                 var sets = initOrderedTable[Value,ValueArray]()
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
 
                 discard sets.hasKeyOrPut(popped, @[])
                 sets[popped].add(captured)
@@ -1456,7 +1584,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
-            "after"     : ({Logical},"start collecting after given condition becomes true")
+            "after"     : ({Logical},"start collecting after given condition becomes true"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -1478,7 +1607,7 @@ proc defineModule*(moduleName: string) =
                     var stoppedAt = -1
                     var res: ValueArray
                 do:
-                    if isTrue(stack.pop()):
+                    if isTrue(popResult(blockStop)):
                         stoppedAt = indx
                         if iteratorMode:
                             when captured is ValueArray:
@@ -1500,7 +1629,7 @@ proc defineModule*(moduleName: string) =
                 doIterate({AcceptsLit, WithCap}, false, newBlock()):
                     var res: ValueArray
                 do:
-                    if isTrue(stack.pop()):
+                    if isTrue(popResult(blockStop)):
                         res.add(captured)
                     else:
                         keepGoing = false
@@ -1520,7 +1649,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
-            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Integer},
         example     = """
@@ -1531,11 +1661,11 @@ proc defineModule*(moduleName: string) =
             ; => 3
         """:
             #=======================================================
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
             doIterate(set[IterCap]({}), false, I0.copyValue):
                 var cntr = 0
             do:
-                if isTrue(stack.pop()):
+                if isTrue(popResult(blockStop)):
                     cntr += 1
             do:
                 push(newInteger(cntr))
@@ -1555,7 +1685,8 @@ proc defineModule*(moduleName: string) =
             "first"     : ({Logical,Integer},"only filter first element/s"),
             "last"      : ({Logical,Integer},"only filter last element/s"),
             "iterator"  : ({Logical},"return the filtered result lazily as an iterator"),
-            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Object,Any,Nothing},
         example     = """
@@ -1593,7 +1724,7 @@ proc defineModule*(moduleName: string) =
             ; => [1 3 5 7]
         """:
             #=======================================================
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
 
             if hadAttr("iterator"):
                 if not aParallel.isNil:
@@ -1616,21 +1747,25 @@ proc defineModule*(moduleName: string) =
             when not defined(WEB):
                 if not aParallel.isNil:
                     if (getAttr("first") != VNULL) or (getAttr("last") != VNULL):
-                        Error_OperationNotPermitted("`.parallel` cannot combine with `.first` / `.last`")
+                        Error_IncompatibleAttributes(currentBuiltinName, ".parallel & .first/.last")
 
             var elemLimit = -1
 
             let onlyFirst =
                 if checkAttr("first"):
                     if isTrue(aFirst): elemLimit = 1
-                    else: elemLimit = aFirst.i
+                    else:
+                        requireNormalInteger(aFirst)
+                        elemLimit = aFirst.i
                     true
                 else: false
 
             let onlyLast =
                 if checkAttr("last"):
                     if isTrue(aLast): elemLimit = 1
-                    else: elemLimit = aLast.i
+                    else:
+                        requireNormalInteger(aLast)
+                        elemLimit = aLast.i
                     true
                 else: false
 
@@ -1641,7 +1776,7 @@ proc defineModule*(moduleName: string) =
                 var res: ValueArray
                 if onlyLast: reverseSrc()
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
                 if isFalse(popped):
                     res.add(captured)
                 else:
@@ -1651,8 +1786,11 @@ proc defineModule*(moduleName: string) =
                         else:
                             filteredItems += captured.len
 
-                        if elemLimit == filteredItems:
-                            stoppedAt = indx+1
+                        if filteredItems >= elemLimit:
+                            when captured is Value:
+                                stoppedAt = indx+1
+                            else:
+                                stoppedAt = indx+captured.len
                             keepGoing = false
                             break
             do:
@@ -1681,7 +1819,8 @@ proc defineModule*(moduleName: string) =
         attrs       = {
             "with"  : ({Literal},"use given index"),
             "seed"  : ({Any},"use specific seed value"),
-            "right" : ({Logical},"perform right folding")
+            "right" : ({Logical},"perform right folding"),
+            "scoped": ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Null,Nothing},
         example     = """
@@ -1734,6 +1873,11 @@ proc defineModule*(moduleName: string) =
             if rollingRight and isIteratorObject(x):
                 Error_OperationNotPermitted("`fold.right` requires reversal/random-access; materialize the iterator first")
 
+            # we need (at least) one param for the accumulator & one for the item
+            let foldParams = (if yKind == Block: y.a.len else: 0)
+            if unlikely(foldParams < 2):
+                Error_IncompatibleBlockSize("fold", foldParams, "at least 2 params")
+
             doIterate({IsRolling}, false, newBlock()):
                 var res: Value
                 if rollingRight: reverseSrc()
@@ -1747,7 +1891,7 @@ proc defineModule*(moduleName: string) =
                         of Block       : newBlock()
                         else           : I0
             do:
-                res = stack.pop()
+                res = popResult(blockStop)
             do:
                 pushResult(res)
 
@@ -1763,7 +1907,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
-            "parallel"  : ({Logical,Integer},"compute keys concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"compute keys concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Dictionary,Nothing},
         example     = """
@@ -1781,11 +1926,11 @@ proc defineModule*(moduleName: string) =
             ; [0:[one three] 1:[two four]]
         """:
             #=======================================================
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
             doIterate({AcceptsLit, WithCap}, false, newDictionary()):
                 var res = initOrderedTable[string,Value]()
             do:
-                let popped = $(stack.pop())
+                let popped = $(popResult(blockStop))
                 discard res.hasKeyOrPut(popped, newBlock())
                 res[popped].a.add(captured)
             do:
@@ -1797,14 +1942,15 @@ proc defineModule*(moduleName: string) =
         rule        = PrefixPrecedence,
         description = "iterate through collection, executing given block for each item",
         args        = {
-            "collection"    : {Integer,String,Block,Range,Inline,Dictionary,Object},
+            "collection"    : {Integer,String,Block,Range,Inline,Dictionary,Object,Binary},
             "params"        : {Literal,Block,Null},
             "action"        : {Block,Bytecode}
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
             "forever"   : ({Logical},"cycle through collection infinitely"),
-            "parallel"  : ({Logical,Integer},"run each item in its own cooperative fiber; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"run each item in its own cooperative fiber; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Nothing},
         example     = """
@@ -1847,24 +1993,34 @@ proc defineModule*(moduleName: string) =
             ; 1 => one
             ; 2 => two
             ..........
+            total: 0
+            loop.scoped 1..3 'x [         ; nothing in there gets out
+                total: total + x
+                print total
+            ]
+            ; 1
+            ; 2
+            ; 3
+            print total                   ; 0
+            ..........
             loop.forever [1 2 3] => print
             ; 1 2 3 1 2 3 1 2 3 ...
         """:
             #=======================================================
             let doForever = hadAttr("forever")
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
             when not defined(WEB):
                 if doForever and (not aParallel.isNil):
-                    Error_OperationNotPermitted("`.parallel` cannot combine with `.forever`")
+                    Error_IncompatibleAttributes(currentBuiltinName, ".parallel & .forever")
             if doForever:
-                doIterate(set[IterCap]({}), true, VNULL):
+                doIterate(set[IterCap]({}), true, nil):
                     discard
                 do:
                     discard
                 do:
                     discard
             else:
-                doIterate(set[IterCap]({}), false, VNULL):
+                doIterate(set[IterCap]({}), false, nil):
                     discard
                 do:
                     discard
@@ -1877,14 +2033,15 @@ proc defineModule*(moduleName: string) =
         rule        = PrefixPrecedence,
         description = "map items in collection to values returned from given action",
         args        = {
-            "collection"    : {Integer,String,Block,Range,Inline,Dictionary,Object,Literal},
+            "collection"    : {Integer,String,Block,Range,Inline,Dictionary,Object,Binary,Literal},
             "params"        : {Literal,Block,Null},
             "action"        : {Block,Bytecode}
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
             "iterator"  : ({Logical},"return mapped values lazily as an iterator"),
-            "parallel"  : ({Logical,Integer},"run each item in its own cooperative fiber; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"run each item in its own cooperative fiber; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Object,Nothing},
         example     = """
@@ -1926,7 +2083,7 @@ proc defineModule*(moduleName: string) =
             ; outer state inside the body.
         """:
             #=======================================================
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
 
             if hadAttr("iterator"):
                 if not aParallel.isNil:
@@ -1945,14 +2102,11 @@ proc defineModule*(moduleName: string) =
                 return
 
             doIterate({AcceptsLit, WithCounter}, false, newBlock()):
-                var res: ValueArray
-                if sourceLen >= 0:
-                    res = newSeq[Value](sourceLen)
+                # not every iteration gives us a value (e.g. after a `continue`)
+                # & the source may be infinite: so, its size is only a hint
+                var res: ValueArray = newSeqOfCap[Value](if sourceLen == InfiniteRange: 0 else: sourceLen)
             do:
-                if sourceLen >= 0:
-                    res[cntr] = stack.pop()
-                else:
-                    res.add(stack.pop())
+                res.add(popResult(blockStop))
             do:
                 pushResult(newBlock(res))
 
@@ -1969,7 +2123,8 @@ proc defineModule*(moduleName: string) =
         attrs       = {
             "with"      : ({Literal},"use given index"),
             "value"     : ({Logical},"also include predicate values"),
-            "parallel"  : ({Logical,Integer},"extract keys concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"extract keys concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -1983,13 +2138,13 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             let withValue = hadAttr("value")
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
 
             doIterate({AcceptsLit, WithCap}, false, VNULL):
                 var selected: ValueArray
                 var maxVal: Value = VNULL
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
                 if selected.len == 0 or popped > maxVal:
                     maxVal = popped
                     when captured is Value:
@@ -2021,7 +2176,8 @@ proc defineModule*(moduleName: string) =
         attrs       = {
             "with"      : ({Literal},"use given index"),
             "value"     : ({Logical},"also include predicate values"),
-            "parallel"  : ({Logical,Integer},"extract keys concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"extract keys concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Nothing},
         example     = """
@@ -2035,13 +2191,13 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             let withValue = hadAttr("value")
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
 
             doIterate({AcceptsLit, WithCap}, false, VNULL):
                 var selected: ValueArray
                 var minVal: Value = VNULL
             do:
-                let popped = stack.pop()
+                let popped = popResult(blockStop)
                 if selected.len == 0 or popped < minVal:
                     minVal = popped
                     when captured is Value:
@@ -2088,7 +2244,8 @@ proc defineModule*(moduleName: string) =
             "last"      : ({Logical,Integer},"only return last element/s"),
             "n"         : ({Integer},"only return n-th element"),
             "iterator"  : ({Logical},"return selected values lazily as an iterator"),
-            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Block,Object,Any,Nothing},
         example     = """
@@ -2126,7 +2283,7 @@ proc defineModule*(moduleName: string) =
             ; => [2 4 6 8]
         """:
             #=======================================================
-            let aParallel = popAttr("parallel")
+            let aParallel {.used.} = popAttr("parallel")
 
             if hadAttr("iterator"):
                 if not aParallel.isNil:
@@ -2148,27 +2305,32 @@ proc defineModule*(moduleName: string) =
             when not defined(WEB):
                 if not aParallel.isNil:
                     if (getAttr("first") != VNULL) or (getAttr("last") != VNULL) or (getAttr("n") != VNULL):
-                        Error_OperationNotPermitted("`.parallel` cannot combine with `.first` / `.last` / `.n`")
+                        Error_IncompatibleAttributes(currentBuiltinName, ".parallel & .first/.last/.n")
 
             var elemLimit = -1
 
             let onlyFirst =
                 if checkAttr("first"):
                     if isTrue(aFirst): elemLimit = 1
-                    else: elemLimit = aFirst.i
+                    else:
+                        requireNormalInteger(aFirst)
+                        elemLimit = aFirst.i
                     true
                 else: false
 
             let onlyLast =
                 if checkAttr("last"):
                     if isTrue(aLast): elemLimit = 1
-                    else: elemLimit = aLast.i
+                    else:
+                        requireNormalInteger(aLast)
+                        elemLimit = aLast.i
                     true
                 else: false
 
             var nth = -1
             let onlyN =
                 if checkAttr("n"):
+                    requireNormalInteger(aN)
                     nth = aN.i
                     true
                 else: false
@@ -2179,12 +2341,12 @@ proc defineModule*(moduleName: string) =
                 var res: ValueArray
                 if onlyLast: reverseSrc()
             do:
-                if isTrue(stack.pop()):
+                if isTrue(popResult(blockStop)):
                     if likely(not onlyN):
                         res.add(captured)
 
                         if onlyFirst or onlyLast:
-                            if elemLimit == res.len:
+                            if res.len >= elemLimit:
                                 keepGoing = false
                                 break
                     else:
@@ -2222,7 +2384,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
-            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; first `false` decides and cancels the rest. integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; first `false` decides and cancels the rest. integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Logical},
         example     = """
@@ -2248,7 +2411,7 @@ proc defineModule*(moduleName: string) =
                     let aParallel = popAttr("parallel")
                     if not aParallel.isNil:
                         if aParallel.kind notin tParallel:
-                            Error_OperationNotPermitted("`.parallel` expects a logical flag or a positive integer")
+                            Error_InvalidValue(currentBuiltinName, ".parallel:", Dumper(aParallel), ":logical or a positive :integer")
                         prepareIteration(doesAcceptLiterals=false)
                         let iteratorMode {.inject, used.} = isIteratorObject(iterable)
                         if iteratorMode:
@@ -2260,7 +2423,7 @@ proc defineModule*(moduleName: string) =
             doIterate(set[IterCap]({}), false, VTRUE):
                 discard
             do:
-                if isFalse(stack.pop()):
+                if isFalse(popResult(blockStop)):
                     push(VFALSE)
                     return
             do:
@@ -2278,7 +2441,8 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "with"      : ({Literal},"use given index"),
-            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; first `true` decides and cancels the rest. integer caps the number of in-flight fibers")
+            "parallel"  : ({Logical,Integer},"evaluate the predicate concurrently; first `true` decides and cancels the rest. integer caps the number of in-flight fibers"),
+            "scoped"    : ({Logical},"whatever the block sets stays in there - every time, from scratch")
         },
         returns     = {Logical},
         example     = """
@@ -2307,7 +2471,7 @@ proc defineModule*(moduleName: string) =
                     let aParallel = popAttr("parallel")
                     if not aParallel.isNil:
                         if aParallel.kind notin tParallel:
-                            Error_OperationNotPermitted("`.parallel` expects a logical flag or a positive integer")
+                            Error_InvalidValue(currentBuiltinName, ".parallel:", Dumper(aParallel), ":logical or a positive :integer")
                         prepareIteration(doesAcceptLiterals=false)
                         let iteratorMode {.inject, used.} = isIteratorObject(iterable)
                         if iteratorMode:
@@ -2319,7 +2483,7 @@ proc defineModule*(moduleName: string) =
             doIterate(set[IterCap]({}), false, VFALSE):
                 discard
             do:
-                if isTrue(stack.pop()):
+                if isTrue(popResult(blockStop)):
                     push(VTRUE)
                     return
             do:

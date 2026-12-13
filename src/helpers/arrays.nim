@@ -10,18 +10,43 @@
 # Libraries
 #=======================================
 
-import hashes, sequtils, strutils, tables, unicode
+import algorithm, hashes, sequtils, strutils, tables, unicode
 
 import helpers/sets
 
+import vm/[checks, globals]
+when not defined(WEB):
+    import vm/[errors, faults]
 import vm/values/comparison
-import vm/values/value
+import vm/values/[printable, value]
+import vm/values/custom/vbinary
 
 #=======================================
 # Methods
 #=======================================
 
+proc sortedByKey*(arr: ValueArray, key: string, order: SortOrder): ValueArray =
+    ## Sort given Dictionaries/Objects by the value of given key
+    ## 
+    ## Empowers `Collections/sort.by`
+    # every item: a Dictionary or Object with that key
+    # (fetched just once, and not for every comparison)
+    var keyed = newSeqOfCap[(Value, Value)](arr.len)
+    for item in arr:
+        case item.kind:
+            of Dictionary: keyed.add((GetDictionaryKey(item, key), item))
+            of Object: keyed.add((GetObjectKey(item, key), item))
+            else: showWrongValueAttrTypeError("sort", "by", item, {Dictionary, Object})
+
+    keyed.sort(proc (p1, p2: (Value, Value)): int = cmp(p1[0], p2[0]),
+                order = order)
+
+    result = newSeqOfCap[Value](keyed.len)
+    for p in keyed: result.add(p[1])
+
 proc flattened*(v: Value,once = false,level = 0): Value =
+    when not defined(WEB): checkNesting()
+
     result = newBlock()
 
     for item in v.a:
@@ -77,12 +102,25 @@ func removeByIndex*(arr: ValueArray, index: int): ValueArray =
         if i!=index:
             result.add(v)
 
+func removeByIndex*(str: string, index: int): string =
+    var runes = str.toRunes()
+    if index >= 0 and index < runes.len:
+        runes.delete(index)
+    return $runes
+
+proc keyOf(what: Value): string =
+    ## the dictionary key given value corresponds to
+    ## (just like with `get` & `set`)
+    if what.kind in {String, Word, Literal}: what.s
+    else: $(what)
+
 proc removeFirst*(dict: ValueDict, what: Value, key: bool): ValueDict =
+    let name = if key: keyOf(what) else: ""
     result = initOrderedTable[string,Value]()
     var searching = true
     for k,v in pairs(dict):
         if key:
-            if searching and k==what.s:
+            if searching and k==name:
                 searching = false
             else:
                 result[k] = v
@@ -93,17 +131,18 @@ proc removeFirst*(dict: ValueDict, what: Value, key: bool): ValueDict =
                 result[k] = v
 
 proc removeAll*(dict: ValueDict, what: Value, key: bool): ValueDict =
+    let name = if key: keyOf(what) else: ""
     result = initOrderedTable[string,Value]()
     for k,v in pairs(dict):
         if key:
-            if k!=what.s:
+            if k!=name:
                 result[k] = v
         else:
             if v!=what:
                 result[k] = v
 
 func removeAll*(str: string, what: Value): string =
-    if what.kind == String:
+    if what.kind in {String, Literal, Word}:
         return str.replace(what.s)
     elif what.kind == Char:
         return str.replace($(what.c))
@@ -167,6 +206,22 @@ proc deduplicated*[T](s: openArray[T], isSorted: bool = false): seq[T] =
           prev = s[i]
           result.add(prev)
     else:
+      when T is Value:
+        # if all values are of kinds where equality simply means
+        # "same kind & same content", we can use a hash table, instead
+        # of comparing every item against all the ones we've already kept
+        const hashableKinds = {Null, Logical, Char, String, Word, Literal,
+                               Label, Attribute, AttributeLabel, Symbol}
+        var hashable = true
+        for itm in items(s):
+          if itm.kind notin hashableKinds and not (itm.kind == Integer and itm.iKind == NormalInteger):
+            hashable = false
+            break
+        if hashable:
+          var seen = initTable[Value, bool](s.len)
+          for itm in items(s):
+            if not seen.hasKeyOrPut(itm, true): result.add(itm)
+          return
       for itm in items(s):
         if not result.contains(itm): result.add(itm)
 
@@ -214,6 +269,8 @@ proc prependInPlace*(s: var Value, t: Value) {.inline.} =
 
 
 proc inNestedBlock*(container: ValueArray, target: Value): bool =
+    when not defined(WEB): checkNesting()
+
     for element in container:
         if element == target:
             return true
@@ -223,3 +280,18 @@ proc inNestedBlock*(container: ValueArray, target: Value): bool =
         
     return false
         
+
+func asBytes*(v: Value, res: var VBinary): bool =
+    ## get a byte (an :integer within 0..255) or a :binary,
+    ## as something to look for in a :binary
+    case v.kind:
+        of Integer:
+            if v.iKind == NormalInteger and v.i in 0..255:
+                res = @[byte(v.i)]
+                return true
+        of Binary:
+            res = v.n
+            return true
+        else:
+            discard
+    return false

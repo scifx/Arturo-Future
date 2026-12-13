@@ -22,9 +22,8 @@
 import math, random, sequtils, sugar
 
 when defined(WEB):
-    import std/jsbigints
-
-when defined(GMP):
+    import helpers/jsbignums
+else:
     import helpers/bignums as BignumsHelper
 
 import helpers/intrinsics
@@ -83,10 +82,10 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             if xKind==Integer:
                 if x.iKind==NormalInteger: 
-                    push(newInteger(abs(x.i)))
+                    if unlikely(x.i == low(int)): push(normalIntegerNeg(x.i))
+                    else: push(newInteger(abs(x.i)))
                 else:
-                    when defined(WEB) or defined(GMP):
-                        push(newInteger(abs(x.bi)))
+                    push(newInteger(abs(x.bi)))
             elif xKind==Floating:
                 push(newFloating(abs(x.f)))
             elif xKind==Complex:
@@ -231,7 +230,7 @@ proc defineModule*(moduleName: string) =
         attrs       = NoAttrs,
         returns     = {Floating},
         example     = """
-            a: to complex [1 1]     ; a: 1.0+1.0i
+            a: to :complex [1 1]    ; a: 1.0+1.0i
             print angle a           ; 0.7853981633974483
         """:
             #=======================================================
@@ -355,10 +354,10 @@ proc defineModule*(moduleName: string) =
         returns     = {Floating,Complex},
         example     = """
             atan2 1 1           ; 0.7853981633974483
-            atan2 1 1.5         ; 0.9827937232473291
+            atan2 1 1.5         ; 0.5880026035475675
         """:
             #=======================================================
-            push(newFloating(arctan2(asFloat(y), asFloat(x))))
+            push(newFloating(arctan2(asFloat(x), asFloat(y))))
 
     builtin "atanh",
         alias       = unaliased, 
@@ -399,7 +398,13 @@ proc defineModule*(moduleName: string) =
             print ceil to :rational @[neg 7 2]  ; -3
         """:
             #=======================================================
-            push(newInteger(int(ceil(asFloat(x)))))
+            if xKind == Integer:
+                push(x)
+            else:
+                let f = ceil(asFloat(x))
+                if classify(f) in {fcNan, fcInf, fcNegInf}:
+                    Error_IntegerOperationOverflow(currentBuiltinName, @[Dumper(x)])
+                push(integerFromFloat(f))
 
     builtin "clamp",
         alias       = unaliased, 
@@ -431,10 +436,11 @@ proc defineModule*(moduleName: string) =
             case y.kind
             of Range:
                 if not y.rng.numeric:
-                    Error_IncompatibleValueType("clamp", valueKind(y), "numeric range")
+                    Error_IncompatibleValueType(currentBuiltinName, valueKind(y), "numeric range")
                 
-                if (let minElem = y.rng.min()[1]; x.asFloat < float(minElem.i)): push(minElem)
-                elif (let maxElem = y.rng.max()[1]; x.asFloat > float(maxElem.i)): push(maxElem)
+                # (an infinite one has just one limit)
+                if (let minElem = y.rng.min()[1]; x.asFloat < minElem.asFloat): push(minElem)
+                elif (let maxElem = y.rng.max()[1]; x.asFloat > maxElem.asFloat): push(maxElem)
                 else: push(x)       
             of Block:
                 y.requireBlockSize(2)
@@ -620,6 +626,7 @@ proc defineModule*(moduleName: string) =
             if xKind==Rational:
                 rat = x.rat
             elif xKind==Integer:
+                requireNormalInteger(x)
                 rat = toRational(x.i)
             else:
                 rat = toRational(x.f)
@@ -660,7 +667,10 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             var base = 10
             if checkAttr("base"):
+                requireNormalInteger(aBase)
                 base = aBase.i
+                if base < 2:
+                    Error_InvalidValue(currentBuiltinName, ".base:", Dumper(aBase), "an :integer greater than 1")
 
             if x.kind == Block:
                 var digits = x.a
@@ -673,8 +683,7 @@ proc defineModule*(moduleName: string) =
                 if x.iKind == NormalInteger:
                     push newBlock(getDigits(x.i, base).map((z)=>newInteger(z)))
                 else:
-                    when defined(WEB) or defined(GMP):
-                        push newBlock(getDigits(x.bi, base).map((z)=>newInteger(z)))
+                    push newBlock(getDigits(x.bi, base).map((z)=>newInteger(z)))
 
     builtin "exp",
         alias       = unaliased, 
@@ -715,7 +724,9 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             if unlikely(x.iKind == BigInteger):
-                Error_InvalidOperation("factorial", valueKind(x, withBigInfo=true), "")
+                Error_IntegerOperationOverflow(currentBuiltinName, @[Dumper(x)], "Way too big a number to get the factorial of")
+            elif unlikely(x.i < 0):
+                Error_InvalidValue(currentBuiltinName, "", Dumper(x), "a non-negative :integer")
             else:
                 push(factorial(x.i))
 
@@ -750,11 +761,10 @@ proc defineModule*(moduleName: string) =
                 else:
                     push(newBlock(factors(x.i).map((x)=>newInteger(x))))
             else:
-                when defined(WEB) or defined(GMP):
-                    if prime:
-                        push(newBlock(primeFactorization(x.bi).map((x)=>newInteger(x))))
-                    else:
-                        push(newBlock(factors(x.bi).map((x)=>newInteger(x))))
+                if prime:
+                    push(newBlock(primeFactorization(x.bi).map((x)=>newInteger(x))))
+                else:
+                    push(newBlock(factors(x.bi).map((x)=>newInteger(x))))
 
     builtin "floor",
         alias       = unaliased, 
@@ -774,7 +784,13 @@ proc defineModule*(moduleName: string) =
             print floor to :rational @[neg 7 2] ; -4
         """:
             #=======================================================
-            push(newInteger(int(floor(asFloat(x)))))
+            if xKind == Integer:
+                push(x)
+            else:
+                let f = floor(asFloat(x))
+                if classify(f) in {fcNan, fcInf, fcNegInf}:
+                    Error_IntegerOperationOverflow(currentBuiltinName, @[Dumper(x)])
+                push(integerFromFloat(f))
 
     when not defined(WEB):
         builtin "gamma",
@@ -809,6 +825,10 @@ proc defineModule*(moduleName: string) =
             print gcd [48 60 120]         ; 12
         """:
             #=======================================================
+            if x.a.len == 0:
+                push(I0)
+                return
+
             var current = x.a[0]
             requireValue(current, {Integer})
 
@@ -819,16 +839,21 @@ proc defineModule*(moduleName: string) =
 
                 if current.iKind==NormalInteger:
                     if elem.iKind==BigInteger:
-                        when defined(GMP):
-                            current = newInteger(gcd(current.i, elem.bi))
+                        current = newInteger(gcd(current.i, elem.bi))
                     else:
-                        current = newInteger(safeGcd(current.i, elem.i))
-                else:
-                    when defined(GMP):
-                        if elem.iKind==BigInteger:
-                            current = newInteger(gcd(current.bi, elem.bi))
+                        when not defined(WEB):
+                            # the smallest Integer has no positive counterpart
+                            if unlikely(current.i == low(int) or elem.i == low(int)):
+                                current = newInteger(gcd(current.i, newInt(elem.i)))
+                            else:
+                                current = newInteger(safeGcd(current.i, elem.i))
                         else:
-                            current = newInteger(gcd(current.bi, elem.i))
+                            current = newInteger(safeGcd(current.i, elem.i))
+                else:
+                    if elem.iKind==BigInteger:
+                        current = newInteger(gcd(current.bi, elem.bi))
+                    else:
+                        current = newInteger(gcd(current.bi, elem.i))
                 inc(i)
 
             push(current)
@@ -868,6 +893,10 @@ proc defineModule*(moduleName: string) =
             print lcm [48 60 120]         ; 240
         """:
             #=======================================================
+            if x.a.len == 0:
+                push(I1)
+                return
+
             var current = x.a[0]
             requireValue(current, {Integer})
 
@@ -878,19 +907,30 @@ proc defineModule*(moduleName: string) =
 
                 if current.iKind==NormalInteger:
                     if elem.iKind==BigInteger:
-                        when defined(GMP):
-                            current = newInteger(lcm(current.i, elem.bi))
+                        current = newInteger(lcm(current.i, elem.bi))
                     else:
-                        current = newInteger(safeLcm(current.i, elem.i))
-                else:
-                    when defined(GMP):
-                        if elem.iKind==BigInteger:
-                            current = newInteger(lcm(current.bi, elem.bi))
+                        when not defined(WEB):
+                            # the smallest Integer has no positive counterpart
+                            if unlikely(current.i == low(int) or elem.i == low(int)):
+                                current = newInteger(lcm(current.i, newInt(elem.i)))
+                            else:
+                                let common = safeGcd(current.i, elem.i)
+                                var res: int
+                                if common != 0 and mulIntWithOverflow(abs(current.i) div common, abs(elem.i), res):
+                                    current = newInteger(lcm(current.i, newInt(elem.i)))
+                                else:
+                                    current = newInteger(res)
                         else:
-                            current = newInteger(lcm(current.bi, elem.i))
+                            current = newInteger(safeLcm(current.i, elem.i))
+                else:
+                    if elem.iKind==BigInteger:
+                        current = newInteger(lcm(current.bi, elem.bi))
+                    else:
+                        current = newInteger(lcm(current.bi, elem.i))
                 inc(i)
 
-            push(current)
+            # (never negative, just like `gcd`)
+            push(if current < I0: current * I1M else: current)
 
     builtin "ln",
         alias       = unaliased, 
@@ -958,6 +998,7 @@ proc defineModule*(moduleName: string) =
             if xKind==Rational:
                 rat = x.rat
             elif xKind==Integer:
+                requireNormalInteger(x)
                 rat = toRational(x.i)
             else:
                 rat = toRational(x.f)
@@ -967,34 +1008,33 @@ proc defineModule*(moduleName: string) =
             else:
                 push(newInteger(getNumerator(rat, big=true)))
 
-    when defined(GMP):
-        # TODO(Numbers\powmod) not working for Web builds
-        # labels: web,enhancement
-        builtin "powmod",
-            alias       = unaliased, 
-            op          = opNop,
-            rule        = PrefixPrecedence,
-            description = "modular exponentiation: calculate the result of (base^exponent) % divider",
-            args        = {
-                "base"      : {Integer},
-                "exponent"  : {Integer},
-                "divider"   : {Integer}
-            },
-            attrs       = NoAttrs,
-            returns     = {Integer,Null},
-            example     = """
-                powmod 1 10 3   ; => 1
-                powmod 3 2 6    ; => 3
-                powmod 5 5 15   ; => 5
-                powmod 2 3 5    ; => 3
-                powmod 2 4 5    ; => 1
+    builtin "powmod",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "modular exponentiation: calculate the result of (base^exponent) % divider",
+        args        = {
+            "base"      : {Integer},
+            "exponent"  : {Integer},
+            "divider"   : {Integer}
+        },
+        attrs       = NoAttrs,
+        returns     = {Integer,Null},
+        example     = """
+            powmod 1 10 3   ; => 1
+            powmod 3 2 6    ; => 3
+            powmod 5 5 15   ; => 5
+            powmod 2 3 5    ; => 3
+            powmod 2 4 5    ; => 1
 
-                print (powmod 2 168277 673109) = (2 ^ 168277) % 673109
-                ; true
+            print (powmod 2 168277 673109) = (2 ^ 168277) % 673109
+            ; true
 
-            """:
-                #=======================================================
-                push(powmod(x, y, z))
+        """:
+            #=======================================================
+            if z == I0:
+                Error_DivisionByZero(Dumper(x))
+            push(powmod(x, y, z))
         
     builtin "product",
         alias       = product, 
@@ -1020,6 +1060,10 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             if (hadAttr("cartesian")):
+                if xKind != Block:
+                    Error_IncompatibleValueType(currentBuiltinName, valueKind(x), ":block of blocks")
+                for item in x.a:
+                    requireValue(item, {Block})
                 let blk = x.a.map((z)=>z.a)
                 push(newBlock(cartesianProduct(blk).map((z) => newBlock(z))))
             else:
@@ -1045,14 +1089,25 @@ proc defineModule*(moduleName: string) =
             "lowerLimit"    : {Integer, Floating, Rational},
             "upperLimit"    : {Integer, Floating, Rational}
         },
-        attrs       = NoAttrs,
+        attrs       = {
+            "secure"    : ({Logical},"use the system's secure random source (e.g. for keys, tokens or passwords)")
+        },
         returns     = {Integer, Floating},
         example     = """
             rnd: random 0 60          ; rnd: (a random number between 0 and 60)
+            ..........
+            pin: random.secure 0 9999 ; pin: (an unpredictable number between 0 and 9999)
         """:
             #=======================================================
-            if xKind==Integer and yKind==Integer:
-                push(newInteger(rand(x.i..y.i)))
+            if hadAttr("secure"):
+                if xKind==Integer and yKind==Integer:
+                    requireNormalInteger(x); requireNormalInteger(y)
+                    push(newInteger(secureRandom(x.i, y.i)))
+                else:
+                    push(newFloating(secureRandom(asFloat(x), asFloat(y))))
+            elif xKind==Integer and yKind==Integer:
+                requireNormalInteger(x); requireNormalInteger(y)
+                push(newInteger(rand(min(x.i, y.i)..max(x.i, y.i))))
             else:
                 push(newFloating(rand(asFloat(x)..asFloat(y))))
 
@@ -1077,6 +1132,7 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             if xKind==Integer:
+                requireNormalInteger(x)
                 push(newRational(reciprocal(toRational(x.i))))
             elif xKind==Floating:
                 push(newRational(reciprocal(toRational(x.f))))
@@ -1104,7 +1160,7 @@ proc defineModule*(moduleName: string) =
             print round to :rational [21 10]    ; 2.0
             print round to :rational [5 2]      ; 3.0
 
-            print round pi          ; 3.0
+            print round pi                      ; 3.0
             ..........
             print round.to:5 pi     ; 3.14159
             print round.to:2 pi     ; 3.14
@@ -1112,6 +1168,7 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             var places = 0
             if checkAttr("to"):
+                requireNormalInteger(aTo)
                 places = aTo.i
                 
             push(newFloating(round(asFloat(x), places)))
@@ -1192,7 +1249,7 @@ proc defineModule*(moduleName: string) =
                         if x.bi > big(0): push(newInteger(1))
                         elif x.bi < big(0): push(newInteger(-1))
                         else: push(newInteger(0))
-                    elif defined(GMP):
+                    else:
                         push(newInteger(int(sign(x.bi))))
             elif xKind==Floating:
                 push(newInteger(sgn(x.f)))
@@ -1224,7 +1281,7 @@ proc defineModule*(moduleName: string) =
             print sin 1.0               ; 0.8414709848078965
             ..........
             sin to :complex [1 1]
-            ; => 0.4983370305551868-0.5910838417210451i
+            ; => 1.2984575814159773+0.6349639147847361i
         """:
             #=======================================================
             processTrigonometric(sin)
@@ -1272,13 +1329,12 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             if (hadAttr("integer")):
-                when defined(WEB) or defined(GMP):
-                    if x.iKind == NormalInteger:
-                        push(newInteger(isqrt(x.i)))
-                    else:
-                        push(newInteger(isqrt(x.bi)))
-                else:
+                if xKind != Integer:
+                    Error_IncompatibleValueType(currentBuiltinName, valueKind(x), ":integer")
+                if x.iKind == NormalInteger:
                     push(newInteger(isqrt(x.i)))
+                else:
+                    push(newInteger(isqrt(x.bi)))
             elif xKind==Complex: push(newComplex(sqrt(x.z)))
             else: push(newFloating(sqrt(asFloat(x))))
 
@@ -1291,10 +1347,11 @@ proc defineModule*(moduleName: string) =
             "collection"    : {Block,Range}
         },
         attrs       = NoAttrs,
-        returns     = {Integer,Floating,Rational},
+        returns     = {Integer,Floating,Rational,Quantity},
         example     = """
             print sum [3 4]           ; 7
             print sum [1 2 4 6]       ; 13
+            print sum @[1`m 50`cm]    ; 1.5 m
             ..........
             print sum 1..10           ; 55
         """:
@@ -1305,6 +1362,11 @@ proc defineModule*(moduleName: string) =
                     sum += item
             else:
                 var i = 0
+                # (a quantity can be added only to another one,
+                # so we cannot start from a plain 0)
+                if x.a.len > 0 and x.a[0].kind == Quantity:
+                    sum = x.a[0].copyValue
+                    i = 1
                 while i<x.a.len:
                     sum += x.a[i]
                     i += 1
@@ -1422,7 +1484,7 @@ proc defineModule*(moduleName: string) =
                 if x.iKind==BigInteger:
                     when defined(WEB):
                         push(newLogical(x.bi < big(0)))
-                    elif defined(GMP):
+                    else:
                         push(newLogical(negative(x.bi)))
                 else:
                     push(newLogical(x < I0))
@@ -1450,7 +1512,7 @@ proc defineModule*(moduleName: string) =
             print select 1..10 => odd?       ; 1 3 5 7 9
         """:
             #=======================================================
-            push(newLogical(x % I2 == I1))
+            push(newLogical(x % I2 != I0))
 
     builtin "positive?",
         alias       = unaliased, 
@@ -1471,7 +1533,7 @@ proc defineModule*(moduleName: string) =
                 if x.iKind==BigInteger:
                     when defined(WEB):
                         push(newLogical(x.bi > big(0)))
-                    elif defined(GMP):
+                    else:
                         push(newLogical(positive(x.bi)))
                 else:
                     push(newLogical(x > I0))
@@ -1508,8 +1570,7 @@ proc defineModule*(moduleName: string) =
             if x.iKind==NormalInteger:
                 push(newLogical(isPrime(x.i.uint64)))
             else:
-                when defined(GMP):
-                    push(newLogical(probablyPrime(x.bi,25)>0))
+                push(newLogical(probablyPrime(x.bi,25)>0))
 
     #----------------------------
     # Constants

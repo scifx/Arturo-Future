@@ -14,7 +14,7 @@
 
 import macros, strutils, tables
 
-import vm/profiler
+import vm/errors
 import vm/values/value
 
 #=======================================
@@ -42,16 +42,27 @@ var
 
 # Main stack
 
-proc push*(v: Value) = 
+proc stackFull*() {.noinline.} =
+    ## report a stack that's (almost) full
+    ## (whoever catches the error, drops 
+    ## whatever was left there)
+    Error_StackFull()
+
+template stackAlmostFull*(): bool =
+    ## are we about to run out of stack?
+    ## (not checked on every push, for performance reasons,
+    ## so we leave enough room for whatever comes in between)
+    SP > Stack.len - 10000
+
+proc push*(v: sink Value) {.inline.} =
     # TODO(Stack/push) performance enhancements?
     #  this was a `template` that we converted into a `proc` so that
     #  we could get the whole project to compile with Nim 2.0.8
     #  does it make any sense performance-wise?
     #  labels: vm, stack, enhancement, performance, benchmark
     ## push given value onto the stack
-    hookProcProfiler("stack/push"):
-        Stack[SP] = v
-        SP += 1
+    Stack[SP] = v
+    SP += 1
 
 template push*(v: ValueArray, a: int, b: int, reversed=false, doMove=false) =
     ## push values from given array onto the stack, using ``a`` and ``b`` as 
@@ -69,12 +80,7 @@ template push*(v: ValueArray, a: int, b: int, reversed=false, doMove=false) =
 
 template pop*(): Value = 
     ## pop last value from the stack
-    when defined(PROFILER):
-        hookProcProfiler("stack/pop"):
-            SP -= 1
-            discard Stack[SP]
-    else:
-        SP -= 1
+    SP -= 1
     move Stack[SP]
 
 template popN*(n: int) =
@@ -83,6 +89,19 @@ template popN*(n: int) =
     ## **Hint**: This doesn't return any value whatsoever; 
     ## all it does is decrease the stack pointer accordingly
     SP -= n
+
+template dropUntil*(stop: int) =
+    ## drop whatever has been left on the stack 
+    ## above given position (e.g. by an expression 
+    ## that was interrupted by an error)
+    if SP > stop:
+        SP = stop
+
+template popResult*(stop: int): Value =
+    ## pop what the block that just ran gave us - ``stop`` being
+    ## where the stack was before it - or null, if it was nothing
+    ## (e.g. because it's empty)
+    (if likely(SP > stop): stack.pop() else: VNULL)
 
 template peek*(pos: int): Value =
     ## return last ``pos`` value from the stack, 
@@ -143,15 +162,16 @@ proc getAttr*(attr: string): Value {.inline.} =
     ## get attribute ``attr`` from the attributes table
     ## 
     ## **Hint:** Returns ``VNULL`` if attribute doesn't exist
-    Attrs.getOrDefault(attr, VNULL)
+    if Attrs.len == 0: VNULL
+    else: Attrs.getOrDefault(attr, VNULL)
 
 proc popAttr*(attr: string): Value {.inline.} =
     ## pop attribute ``attr`` from the attributes table
     ## 
     ## **Hint:** Returns ``nil`` if attribute doesn't exist
     result = nil
-    hookProcProfiler("stack/popAttr"):
-        discard Attrs.pop(attr, result)
+    if Attrs.len == 0: return
+    discard Attrs.pop(attr, result)
 
 macro checkAttrUnsafeImpl*(name: untyped): untyped =
     ## check if attribute ``name`` exists in the attributes table
@@ -182,7 +202,7 @@ template checkAttr*(name: untyped, doValidate=true): untyped =
 template hadAttr*(attr: string): bool = 
     ## check if attribute ``attr`` exists in the attributes table
     ## and pop it, if it does
-    (not popAttr(attr).isNil)
+    (Attrs.len > 0 and not popAttr(attr).isNil)
 
 proc getAttrsDict*(): Value =
     ## get the attributes table as a Dictionary value

@@ -22,16 +22,17 @@
 # Libraries
 #=======================================
 
-import algorithm, hashes, options
+import algorithm, hashes
 import sequtils, sugar
 
 when not defined(WEB):
     import helpers/parallelism as ParallelismHelper
 
 when not defined(WEB):
-    import oids, os
+    import oids, options, os, times
 
     import helpers/ffi
+
     import vm/packager
 else:
     import random
@@ -47,21 +48,168 @@ import vm/[errors, eval, exec, parse, runtime]
 when defined(BUNDLE):
     import std/private/ospaths2
     import vm/bundle/resources
+    import vm/values/custom/vversion
 
 #=======================================
 # Helpers
 #=======================================
 
-proc replacingAmpersands(va: Value, what: Value): Value =
-    var theBlock = newBlock()
-    for v in va.a:
-        if v.kind == Symbol and v.m == ampersand:
-            theBlock.a.add(what)
-        elif v.kind == Block:
-            theBlock.a.add(v.replacingAmpersands(what))
-        else:
-            theBlock.a.add(v)
-    return theBlock
+when not defined(WEB):
+    proc enterImport(path: string, name: string) =
+        let importing = absolutePath(path)
+        if importing in ImportsInProgress or importing == absolutePath(entryFrame().path):
+            Error_CircularImport(name)
+        ImportsInProgress.add(importing)
+
+    template importingFile(path: string, name: string, body: untyped) =
+        enterImport(path, name)
+        pushFrame(path, fromFile=true)
+        try:
+            body
+        finally:
+            discardFrame()
+            discard ImportsInProgress.pop()
+
+    type ImportedType = tuple[name: string, proto: Prototype, passedOn: bool]
+
+    proc enterTypeScope(path: string, importer: uint32): uint32 =
+        ## The scope for the types of the file we're about to import
+        ## (always the same one, for the same file)
+        let file = absolutePath(path)
+        result = typeScopeOf(file)
+        if result == 0 or TypeScopes[result].file != file:
+            result = newTypeScope(importer, file)
+            FileTypeScopes[file] = result
+        FileTypeScopes[path] = result
+
+    proc importedTypes(scope: uint32, importer: uint32, force: bool, newNames: Value, clashes: var seq[string]): seq[ImportedType] =
+        ## The types a file we've just imported has, under the names
+        ## they'll have for us (`#[newName: :name]`)
+        ##
+        ## If a name is already taken by another type, it's a clash -
+        ## unless either of them just came from some other package:
+        ## then, that's the one left out
+        var renaming: Table[string,string]
+        if not newNames.isNil:
+            for newName,v in newNames.d.pairs:
+                if v.kind == Type and v.tpKind == UserType:
+                    renaming[v.tid] = newName
+
+        let folder = parentDir(TypeScopes[scope].file)
+        for k,proto in TypeScopes[scope].names.pairs:
+            let name = renaming.getOrDefault(k, k)
+            let passedOn = proto.scope == 0 or not TypeScopes[proto.scope].file.isRelativeTo(folder)
+            let existing = TypeScopes[importer].names.getOrDefault(name, nil)
+            if not (force or existing.isNil or sameType(existing, proto)):
+                if passedOn: continue
+                if not isPassedOn(importer, name):
+                    clashes.add(":" & name)
+                    continue
+            result.add((name, proto, passedOn))
+
+    var ImportedModules: Table[string,ValueDict]  ## modules already run, by path
+    proc setTypes(types: seq[ImportedType], scope: uint32) =
+        for (name,proto,passedOn) in types:
+            addType(scope, name, proto, passedOn)
+
+    var ImportedModulesTime: Table[string,Time]   ## ...and when they were last modified
+
+    proc scopedModule(path: string, parsed: Value, only: seq[string], previous: var ValueDict): ValueDict =
+        ## Run the module only the first time: importing it again
+        ## gives back the very same symbols it exported then
+        ## (unless the file has changed since: then, `previous`
+        ## is what it had exported the last time)
+        let key = absolutePath(path)
+        let modified = (if fileExists(key): getLastModificationTime(key) else: Time())
+        if not ImportedModules.hasKey(key) or ImportedModulesTime.getOrDefault(key) != modified:
+            previous = ImportedModules.getOrDefault(key)
+            ImportedModules[key] = execScopedModule(parsed)
+            ImportedModulesTime[key] = modified
+        result = ImportedModules[key]
+        if only.len > 0:
+            result = newOrderedTable[string,Value]()
+            for k,v in ImportedModules[key].pairs:
+                if k in only: result[k] = v
+
+when not defined(WEB):
+    type
+        ModuleBody = object
+            dictionaries    : int       ## where we are, while its body runs:
+            scopes          : int       ## so that we can tell an `import` right in it
+            inlineCalls     : int
+            imports         : int       ## from one in a function it calls, or a file it imports
+            imported        : ValueDict ## what got imported in it, by name
+            typeScope       : uint32
+
+    var ModuleBodies: seq[ModuleBody]  ## the modules whose body is running
+
+    proc inModuleBody(): bool =
+        ## Are we right in the body of a module (not in a function
+        ## it calls, nor in a file it imports, nor in a dictionary)?
+        ModuleBodies.len > 0 and
+            ModuleBodies[^1].dictionaries == DictSyms.len and
+            ModuleBodies[^1].scopes == ScopeStack.len and
+            ModuleBodies[^1].inlineCalls == InlineCalls and
+            ModuleBodies[^1].imports == ImportsInProgress.len
+
+proc ownTypeScope(): uint32 =
+    ## Where the types go, of whatever we import right here
+    when not defined(WEB):
+        if inModuleBody(): return ModuleBodies[^1].typeScope
+    currentTypeScope()
+
+proc setSymbols(syms: ValueDict, force: bool, newNames: Value, previous: ValueDict = nil, inModule = false, typeClashes: seq[string] = @[]) =
+    ## Set given symbols, overwriting nothing (unless `force`d):
+    ## if any of them is already set, set none of them - or set
+    ## them under the new names given (`#[newName: 'name]`)
+    ##
+    ## `inModule`: in the module whose body is running, instead
+    var renaming = initTable[string,string]()
+    if not newNames.isNil:
+        for newName,v in newNames.d.pairs:
+            if v.kind in {String,Literal,Word}:
+                renaming[v.s] = newName
+
+    var renamed = newOrderedTable[string,Value]()
+    var clashes = typeClashes
+    for k,v in syms.pairs:
+        let name = renaming.getOrDefault(k, k)
+        if not force:
+            let existing =
+                if inModule: DictSyms[^1].getOrDefault(name)
+                else: Syms.getOrDefault(name)
+            if not existing.isNil:
+                # the very same value (e.g. imported again): nothing to do
+                if system.`==`(existing, v) or existing == v:
+                    continue
+                # what the same file had set, before it changed: not a clash
+                if previous.isNil or not system.`==`(existing, previous.getOrDefault(k)):
+                    clashes.add(name)
+        renamed[name] = v
+
+    if clashes.len > 0:
+        Error_SymbolsAlreadySet(clashes)
+
+    for k,v in renamed.pairs:
+        when not defined(WEB):
+            if inModule:
+                SetDictSym(k, v)
+                if not force: ModuleBodies[^1].imported[k] = v
+                continue
+        SetSym(k, v)
+
+template forceAttr(): bool =
+    ## Whether to overwrite existing symbols: with `.force` - or
+    ## while a file is being imported, where nothing is set for real
+    ## (the import itself checks what eventually reaches our scope)
+    hadAttr("force") or ImportsInProgress.len > 0
+
+template asAttr(): Value =
+    ## The new names given with `.as`, if any
+    var newNames: Value = nil
+    if checkAttr("as"):
+        newNames = aAs
+    newNames
 
 #=======================================
 # Definitions
@@ -108,8 +256,16 @@ proc defineModule*(moduleName: string) =
 
             var sym: VSymbol
             if xKind==String:
-                sym = doParse(x.s, isFile=false).a[0].m
+                let parsed = doParse(x.s, isFile=false)
+                if parsed.a.len == 0:
+                    Error_InvalidValue(currentBuiltinName, "", codify(x), "a symbol")
+                requireValue(parsed.a[0], {Symbol, SymbolLiteral})
+
+                sym = parsed.a[0].m
             elif xKind==Block:
+                if x.a.len == 0:
+                    Error_InvalidValue(currentBuiltinName, "", codify(x), "a block with a symbol")
+
                 let elem {.cursor.} = x.a[0]
                 requireValue(elem, {Symbol, SymbolLiteral})
 
@@ -157,10 +313,7 @@ proc defineModule*(moduleName: string) =
             "function"  : {String,Word,Literal,PathLiteral,Function,Method},
             "params"    : {Block}
         },
-        attrs       = {
-            "external"  : ({String},"path to external library"),
-            "expect"    : ({Type},"expect given return type")
-        },
+        attrs       = NoAttrs,
         returns     = {Any},
         example     = """
             multiply: function [x y][
@@ -170,111 +323,43 @@ proc defineModule*(moduleName: string) =
             call 'multiply [3 5]          ; => 15
             ..........
             call $[x][x+2] [5]            ; 7
-            ..........
-            ; Calling external (C code) functions
-            
-            ; compile with:
-            ; clang -c -w mylib.c
-            ; clang -shared -o libmylib.dylib mylib.o
-            ; 
-            ; NOTE:
-            ; * If you're using GCC, just replace `clang` by `gcc`
-            ; * If you're not on MacOS, replace your `dylib` by the right extension
-            ;   normally they can be `.so` or `.dll` in other Operational Systems.
-            
-            ; #include <stdio.h>
-            ;
-            ; void sayHello(char* name){
-            ;    printf("Hello %s!\n", name);
-            ; }
-            ;
-            ; int doubleNum(int num){
-            ;    return num * 2;
-            ;}
-
-            ; call an external function directly
-            call.external: "mylib" 'sayHello ["John"]
-
-            ; map an external function to a native one
-            doubleNum: function [num][
-                ensure -> integer? num
-                call .external: "mylib"
-                    .expect:   :integer
-                    'doubleNum @[num]
-            ]
-
-            loop 1..3 'x [
-                print ["The double of" x "is" doubleNum x]
-            ]
         """:
             #=======================================================
-            if checkAttr("external"):
-                when not defined(WEB):
-                    let externalLibrary = aExternal.s
+            var fun: Value
 
-                    var expected = Nothing
-                    if checkAttr("expect"):
-                        expected = aExpect.t
-
-                    push(execForeignMethod(externalLibrary, x.s, y.a, expected))
+            if xKind in {Literal, String, Word}:
+                fun = FetchSym(x.s)
+            elif xKind == PathLiteral:
+                fun = FetchPathSym(x.p)
             else:
-                var fun: Value
+                fun = x
 
-                if xKind in {Literal, String, Word}:
-                    fun = FetchSym(x.s)
-                elif xKind == PathLiteral:
-                    fun = FetchPathSym(x.p)
-                else:
-                    fun = x
+            if fun.kind notin {Function, Method}:
+                Error_IncompatibleValueType(currentBuiltinName, valueKind(fun), ":function or :method")
 
-                for v in y.a.reversed:
-                    push(v)
+            let given = y.a.len
+            let needed = (if fun.kind == Function: int(fun.arity) else: int(fun.marity))
+            if unlikely(given < needed):
+                Error_NotEnoughArguments((if xKind in {Literal, String, Word}: x.s else: "<closure>"), given, needed)
 
-                if fun.kind == Function:
-                    if fun.fnKind==UserFunction:
-                        var fid: Hash
+            for v in y.a.reversed:
+                push(v)
+
+            if fun.kind == Function:
+                if fun.fnKind==UserFunction:
+                    var fid: Hash = 0
+                    if fun.memoize:
                         if xKind in {Literal,String}:
                             fid = hash(x.s)
                         else:
                             fid = hash(fun)
-                            
-                        execFunction(fun, fid)
-                    else:
-                        fun.action()()
+
+                    execFunction(fun, fid)
                 else:
-                    var fid: Hash
-                    if xKind in {Literal,String}:
-                        fid = hash(x.s)
-                    else:
-                        fid = hash(fun)
+                    fun.action()()
+            else:
+                execMethod(fun)
 
-                    execMethod(fun, fid)
-
-    # TODO(Core\case) could add `.match` option
-    #  that would actually allow us to match and 
-    #  extract pattern matches
-    #  Previous implementation:
-    #  ```
-    #  if unlikely(doMatch):
-    #      while i < arr.len-1:
-    #          var comparable {.cursor.}: Value 
-    #          if arr[i].kind == Block:
-    #              let stop = SP
-    #              execUnscoped(arr[i])
-    #              let pattern: ValueArray = sTopsFrom(stop)
-    #              comparable = newBlock(pattern)
-    #              SP = stop
-    #          else:
-    #              comparable = arr[i]
-    #          
-    #          if x == comparable:
-    #              handleBranching:
-    #                  execUnscoped(arr[i+1])
-    #              do:
-    #                  break
-    #          i += 2
-    #  ```
-    #  labels: library, new feature, 
     builtin "case",
         alias       = unaliased, 
         op          = opNop,
@@ -322,10 +407,8 @@ proc defineModule*(moduleName: string) =
                     if x == arr[i]:
                         let blk {.cursor.} = arr[i+1]
                         if likely(blk.kind == Block):
-                            handleBranching:
-                                execUnscoped(arr[i+1])
-                            do:
-                                break
+                            execUnscoped(arr[i+1])
+                            break
                         else:
                             push(blk)
                     i += 2
@@ -342,10 +425,7 @@ proc defineModule*(moduleName: string) =
                 
                 if not gotValue.isNil:
                     if gotValue.kind == Block:
-                        handleBranching:
-                            execUnscoped(gotValue)
-                        do:
-                            discard
+                        execUnscoped(gotValue)
                     else:
                         push(gotValue)
 
@@ -443,11 +523,12 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "times"    : ({Integer},"repeat block execution given number of times"),
+            "scoped"   : ({Logical},"whatever the code sets stays in there: nothing leaks to the current scope"),
             "async"    : ({Logical},"evaluate concurrently and return a `:task`"),
             "isolated" : ({Logical},"with `.async`: run in a fresh child process instead of an in-VM fiber (slower spawn, no closure capture, full process isolation)"),
             "lazy"     : ({Logical},"with `.async`: queue the task without running it; first scheduler tick (`wait`/`pause`/...) starts it"),
             "as"       : ({String},"with `.async`: tag the resulting `:task` with a symbolic name (shown in `print` / `inspect` for debugging)"),
-            "timeout"  : ({Integer,Quantity},"with a `:task` arg: give up draining after the given duration (ms by default; accepts time `:quantity` like `2:s`); returns an `:error` value on timeout and leaves the task pending")
+            "timeout"  : ({Integer,Quantity},"with a `:task` arg: give up draining after the given duration (ms by default; accepts time `:quantity` like ``2`s``); returns an `:error` value on timeout and leaves the task pending")
         },
         returns     = {Any,Task},
         example     = """
@@ -467,6 +548,13 @@ proc defineModule*(moduleName: string) =
             ; Hello!
             ; Hello!
             ; Hello!
+            ..........
+            x: 1
+            y: do.scoped [                ; nothing in there gets out
+                x: 41
+                x + 1
+            ]
+            print [x y]                   ; 1 42
             ..........
             ; Importing modules
 
@@ -511,7 +599,10 @@ proc defineModule*(moduleName: string) =
             var times = 1
             var currentTime = 0
 
+            let inOwnScope = hadAttr("scoped")
+
             if checkAttr("times"):
+                requireNormalInteger(aTimes)
                 times = aTimes.i
 
             when not defined(WEB):
@@ -556,23 +647,41 @@ proc defineModule*(moduleName: string) =
             if xKind != String:
                 evaled = evalOrGet(x)
 
-            while currentTime < times:
+            template execute() =
                 if xKind in {Block,Bytecode}:
                     execUnscoped(evaled)
                     
                 else: # string
-                    let (src, tp) = getSource(x.s)
+                    when defined(BUNDLE):
+                        # (only for actual filepaths: `main` is code,
+                        # even if there is a `main.art` in there)
+                        let (src, tp) =
+                            if x.s.isBundledFile(): getBundledOrSource(x.s)
+                            else: getSource(x.s)
+                    else:
+                        let (src, tp) = getSource(x.s)
 
                     if tp==FileData:
+                        # (as with its words: whatever it defines is for everybody around)
+                        FileTypeScopes[x.s] = currentTypeScope()
                         pushFrame(x.s, fromFile=true)
 
-                    let parsed = doParse(src, isFile=false)
-                    if not parsed.isNil:
-                        execUnscoped(parsed)
+                    try:
+                        let parsed = doParse(src, isFile=false, inFile=(tp==FileData))
+                        if not parsed.isNil:
+                            if tp != FileData and x.scoped:
+                                markAsScopedCode(parsed)
+                            execUnscoped(parsed)
+                    finally:
+                        if tp==FileData:
+                            discardFrame()
 
-                    if tp==FileData:
-                        discardFrame()
-                
+            while currentTime < times:
+                if inOwnScope:
+                    withOwnScope: execute()
+                else:
+                    execute()
+
                 currentTime += 1
 
     builtin "dup",
@@ -626,13 +735,24 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             
-            if checkAttr("that"):
+            template holds(): bool =
+                # (if there's no condition at all, there's nothing that holds)
+                let stop = SP
                 execUnscoped(x)
-                if isFalse(stack.pop()):
+                SP > stop and not isFalse(stack.pop())
+
+            if checkAttr("that"):
+                if not holds():
                     Error_AssertionFailed(x.codify(), aThat.s)
             else:
-                execUnscoped(x)
-                if isFalse(stack.pop()):
+                if not holds():
+                    if (let spec = x.data; not spec.isNil and spec.kind == Block):
+                        # a function's own type check,
+                        # for one of its parameters
+                        # (see: `newFunctionFromDefinition`)
+                        let names = spec.a[1].a.map((n) => n.s)
+                        let pos = spec.a[2].i
+                        Error_WrongArgumentType(spec.a[0].s, markArgument(names, pos), Dumper(FetchSym(names[pos])), $(pos+1), spec.a[3..^1].map((t) => codify(t)).join(", "))
                     Error_AssertionFailed(x.codify())
 
     builtin "export",
@@ -644,7 +764,9 @@ proc defineModule*(moduleName: string) =
             "module"     : {Module, Dictionary, Object}
         },
         attrs       = {
-            "all"   : ({Logical},"export everything, regardless of whether it's been marked as public (makes sense only for modules)")
+            "all"   : ({Logical},"export everything, regardless of whether it's been marked as public (makes sense only for modules)"),
+            "force" : ({Logical},"overwrite existing symbols"),
+            "as"    : ({Dictionary},"set symbols under the new names given")
         },
         returns     = {Nothing},
         example     = """
@@ -696,51 +818,35 @@ proc defineModule*(moduleName: string) =
         export.all greeting!
 
         greet "Anonymous" ; Bye, bye, Anonymous!
+        ..........
+        ; Nothing already set gets overwritten
+        shapes: module [
+            size: method.public [x][ ~"shape of size |x|" ]
+        ]
+
+        export shapes!
+        ; Cannot overwrite existing symbol(s):
+        ;     size
+
+        export.as: #[shapeSize: 'size] shapes!
+
+        shapeSize 3         ; => "shape of size 3"
+        size [1 2 3]        ; => 3
+
+        export.force shapes!
+
+        size 3              ; => "shape of size 3"
         """:
             #=======================================================
             let exportAll = hadAttr("all")
+            let force = forceAttr()
+            let newNames = asAttr()
 
             if xKind in {Module, Object}:
-
-                var internalObjName = 
-                    if xKind == Module:
-                        "__" & x.singleton.proto.name
-                    else:
-                        when not defined(WEB):
-                            "__omodule" & "_" & $(genOid())
-                        else:
-                            "__omodule" & "_" & $(rand(1_000_000_000..2_000_000_000))
-
-                SetSym(internalObjName, x.singleton)
-
-                var valuePairs = 
-                    if xKind == Module:
-                        x.singleton.o
-                    else:
-                        x.o
-
-                for k,v in valuePairs.pairs:
-                    if v.kind == Method and (exportAll or v.mpublic):
-                        let newParams = v.mparams.filter((prm) => prm != "this").map((prm) => newString(prm))
-                        var newBody = copyValue(v.mmain)
-                        newBody = newBlock(@[
-                            newLabel("this"),
-                            newWord(internalObjName),
-                            newWord("do"),
-                            newBody
-                        ])
-
-                        var inPath: ref string = nil
-                        if (let methodPath = v.info.path; not methodPath.isNil):
-                            new(inPath)
-                            inPath[] = methodPath[]
-
-                        let fnc = newFunctionFromDefinition(newParams,newBody, inPath=inPath)
-
-                        SetSym(k, fnc)
+                let obj = (if xKind == Module: x.singleton else: x)
+                setSymbols(methodsAsFunctions(obj, exportAll), force, newNames)
             else:
-                for k,v in x.d.pairs:
-                    SetSym(k, v)
+                setSymbols(x.d, force, newNames)
 
     builtin "express",
         alias       = unaliased,
@@ -765,7 +871,7 @@ proc defineModule*(moduleName: string) =
             d\surname: "Doe"
             
             express d
-            ; => #[name: "John" surname: "Doe" ]
+            ; => #[name: "John" surname: "Doe"]
             ..........
             express.pretty #[name: "John" surname: "Doe"]
             ; => #[
@@ -824,7 +930,7 @@ proc defineModule*(moduleName: string) =
             ][
                 ;; description: « takes two numbers and adds them up
                 ;; options: [
-                ;;      mul: :integer « also multiply by given number
+                ;;      mult: :integer « also multiply by given number
                 ;; ]
                 ;; returns: :integer :floating
                 ;; example: {
@@ -853,7 +959,7 @@ proc defineModule*(moduleName: string) =
             ; |        returns  :integer :floating
             ; |--------------------------------------------------------------------------------
             ..........
-            publicF: function .export:['x] [z][
+            publicF: function [z].export:['x][
                 print ["z =>" z]
                 x: 5
             ]
@@ -873,6 +979,15 @@ proc defineModule*(moduleName: string) =
             loop 1..25 [x][
                 print ["Fibonacci of" x "=" fib x]
             ]
+            ..........
+            ; a block of exactly 3 integers
+            average: function [xs [3 :integer]][
+                (sum xs) / 3
+            ]
+
+            average [3 6 9]     ; => 6
+            average [1 2]
+            ; >> Assertion | [is? [3 :integer] xs]
         """:
             #=======================================================
             var imports: Value = nil
@@ -892,9 +1007,10 @@ proc defineModule*(moduleName: string) =
             var memoize = (hadAttr("memoize"))
             var inline = (hadAttr("inline"))
 
-            let argBlock {.cursor.} =
+            let argBlock =
                 if xKind == Block: 
-                    requireValueBlock(x, {Word, Literal, Type})
+                    requireValueBlock(x, {Word, Literal, Type, Block})
+                    requireParamTypes(x)
                     x.a
                 else: @[x]
 
@@ -903,7 +1019,11 @@ proc defineModule*(moduleName: string) =
                 new(inPath)
                 inPath[] = currentF.path
 
-            push(newFunctionFromDefinition(argBlock, y, imports, exports, memoize, inline, inPath))
+            let fun = newFunctionFromDefinition(argBlock, y, imports, exports, memoize, inline, inPath)
+            if y.scoped:
+                # it can see the variables of the method it's in
+                fun.scope = ScopedFrame
+            push(fun)
 
     builtin "if",
         alias       = unaliased, 
@@ -962,7 +1082,10 @@ proc defineModule*(moduleName: string) =
                 "latest"    : ({Logical},"always check for the latest version available"),
                 "lean"      : ({Logical},"return as a dictionary, instead of importing in main namespace"),
                 "only"      : ({Block},"import only selected symbols, if available"),
-                "verbose"   : ({Logical},"output extra information")
+                "force"     : ({Logical},"overwrite existing symbols & types"),
+                "as"        : ({Dictionary},"set symbols & types under the new names given"),
+                "verbose"   : ({Logical},"output extra information"),
+                "library"   : ({Logical},"import native (C) library - or C file, compiling it first - to look for `foreign` functions in (from a block: the first one found)")
             },
             returns     = {Nothing,Dictionary,Block},
             example     = """
@@ -989,96 +1112,149 @@ proc defineModule*(moduleName: string) =
                 import "somepackage"                ; the same works if we have a folder that
                                                     ; is actually structured like a package
                 ..........
+                import "somepackage/extras"         ; import an optional part of a package:
+                                                    ; one its `info.art` says it provides, e.g.
+                                                    ;     provides: #[extras: {src/extras}]
+                ..........
                 d: import.lean "dummy"              ; importing a package as a dictionary
                                                     ; for better namespace isolation
 
                 do [
                     print d\dummyFunc 10            ; works fine :)
                 ]
+                ..........
+                import "dummy"                      ; throws an error, if importing it
+                                                    ; would overwrite any existing symbol - or type
+
+                import.as: #[myFunc: 'dummyFunc] "dummy"
+                                                    ; so: set it under a different name
+
+                import.as: #[dummyPoint: :point] "dummy"
+                                                    ; (the same goes for types)
+
+                import.force "dummy"                ; or overwrite it
+                ..........
+                greetings: module [
+                    import "dummy"                  ; in a module: just for the module itself,
+                                                    ; nothing is set outside of it (types included)
+
+                    greet: method.public [x][
+                        \dummyFunc x               ; used like its own methods
+                    ]
+                ]
+                ..........
+                import.library "sqlite3"            ; import a native library
+                open: foreign 'sqlite3_open [file :string 'db :pointer] :i32
+
+                import.library ["z" "zlib1"]        ; the first one found
+                ..........
+                import.library "fast.c"             ; import our own C code: compiled just once
+                                                    ; (unless it changes), with the system's compiler
+                twice: foreign 'twice [n :cint] :cint
+
+                import.library ["fast" "fast.c"]    ; already compiled? then, no compiler needed
             """:
                 #=======================================================
-                
+
+                when not defined(WEB):
+                    if hadAttr("library"):
+                        when not defined(FFI):
+                            showUnsupportedFeatureError("import.library", "ffi")
+                        if xKind == Block:
+                            var names: seq[string]
+                            for item in x.a:
+                                if item.kind notin {String, Literal}:
+                                    Error_LibraryNotLoaded($(item))
+                                names.add(item.s)
+                            importNativeLibrary(names)
+                        else:
+                            importNativeLibrary(@[x.s])
+                        return
+
                 var branch = "main"
                 let latest = hadAttr("latest")
                 let verbose = hadAttr("verbose")
                 let lean = hadAttr("lean")
+                # right in a module's body: just for the module itself
+                # (nothing set for real elsewhere: what we have, we check)
+                let inModule = not lean and inModuleBody()
+                let hadForce = hadAttr("force")
+                let force = hadForce or (not inModule and ImportsInProgress.len > 0)
+                let newNames = asAttr()
                 var importOnly: seq[string] = @[]
 
-                when defined(BUNDLE):
-                    let (src, path) = getBundledResource(x.s)
-                    pushFrame(path, fromFile=true)
-
-                    let parsed = doParse(src, isFile=false)
-                    if not parsed.isNil:
-                        if importOnly.len > 0:
-                            let got = execScopedModule(parsed, importOnly)
-                            for k,v in got.pairs:
-                                if importOnly.contains(k) or k.startsWith("__module"):
-                                    SetSym(k, v)
-                        else:
-                            execUnscoped(parsed)
-                    discardFrame()
+                var verspec = (true, NoPackageVersion)
+                var pkgs: seq[string]
+                if xKind in {String, Literal}:
+                    pkgs.add(x.s)
                 else:
-                    var verspec = (true, NoPackageVersion)
-                    var pkgs: seq[string]
-                    if xKind in {String, Literal}:
-                        pkgs.add(x.s)
+                    requireValueBlock(x, {String, Literal, Word})
+                    pkgs = x.a.map((p)=>p.s)
+
+                let multiple = pkgs.len > 1
+                
+                if checkAttr("version"):
+                    verspec = (hadAttr("min"), aVersion.version)
+
+                if checkAttr("branch"):
+                    branch = aBranch.s
+
+                if checkAttr("only"):
+                    requireAttrValueBlock("only", aOnly, {String, Literal, Word})
+                    importOnly = aOnly.a.map((w) =>  w.s)
+
+                let verboseBefore = VerbosePackager
+                if verbose:
+                    VerbosePackager = true
+
+                var ret: ValueArray
+
+                for pkg in pkgs:
+                    when defined(BUNDLE):
+                        # which one it is, has already been decided
+                        let version = (if verspec[1] == NoPackageVersion: "" else: $(verspec[1]))
+                        let (code, src) = getBundledModule(pkg, version)
+                        if src == "":
+                            Error_PackageNotFound(pkg)
                     else:
-                        pkgs = x.a.map((p)=>p.s)
-
-                    let multiple = pkgs.len > 1
-                    
-                    if checkAttr("version"):
-                        verspec = (hadAttr("min"), aVersion.version)
-
-                    if checkAttr("branch"):
-                        branch = aBranch.s
-
-                    if checkAttr("only"):
-                        importOnly = aOnly.a.map((w) =>  w.s)
-
-                    let verboseBefore = VerbosePackager
-                    if verbose:
-                        VerbosePackager = true
-
-                    var ret: ValueArray
-
-                    for pkg in pkgs:
-                        if (let res = getEntryForPackage(pkg, verspec, branch, latest); res.isSome):
-                            let src = res.get()
-
-                            if not src.fileExists():
-                                Error_PackageNotValid(pkg)
-
-                            pushFrame(src, fromFile=true)
-
-                            if not lean:
-                                let parsed = doParse(src, isFile=true)
-                                if not parsed.isNil:
-                                    if importOnly.len > 0:
-                                        let got = execScopedModule(parsed, importOnly)
-                                        for k,v in got.pairs:
-                                            if importOnly.contains(k) or k.startsWith("__module"):
-                                                SetSym(k, v)
-                                    else:
-                                        execUnscoped(parsed)
-                            else:
-                                let parsed = doParse(src, isFile=true)
-                                if not parsed.isNil:
-                                    let got = execScopedModule(parsed, importOnly)
-                                    if multiple:
-                                        ret.add(newDictionary(got))
-                                    else:
-                                        push(newDictionary(got))
-
-                            discardFrame()              
-                        else:
+                        let res = getEntryForPackage(pkg, verspec, branch, latest)
+                        if res.isNone:
                             Error_PackageNotFound(pkg)
 
-                    VerbosePackager = verboseBefore
+                        let src = res.get()
+                        if not src.fileExists():
+                            Error_PackageNotValid(pkg)
 
-                    if multiple:
-                        push(newBlock(ret))
+                    let importer = ownTypeScope()
+                    let typeScope = enterTypeScope(src, importer)
+
+                    importingFile(src, pkg):
+                        let parsed =
+                            when defined(BUNDLE): doParse(code, isFile=false, inFile=true)
+                            else: doParse(src, isFile=true)
+
+                        if not parsed.isNil:
+                            if not lean:
+                                var previous: ValueDict
+                                let syms = scopedModule(src, parsed, importOnly, previous)
+                                var typeClashes: seq[string]
+                                let types = importedTypes(typeScope, importer, hadForce, newNames, typeClashes)
+                                setSymbols(syms, force, newNames, previous, inModule, typeClashes)
+                                setTypes(types, importer)
+                            else:
+                                let got = execScopedModule(parsed, importOnly)
+                                # (nothing gets overwritten: we haven't asked for anything to be set)
+                                var ignored: seq[string]
+                                setTypes(importedTypes(typeScope, importer, false, newNames, ignored), importer)
+                                if multiple:
+                                    ret.add(newDictionary(got))
+                                else:
+                                    push(newDictionary(got))
+
+                VerbosePackager = verboseBefore
+
+                if multiple and lean:
+                    push(newBlock(ret))
 
     # TOOD(Core\let) Update thrown errors
     # Basically those errors are placeholders, and need to be replaced very soon.
@@ -1132,8 +1308,7 @@ proc defineModule*(moduleName: string) =
             if xKind==Block and yKind!=Block:
                 for symbol in x.a:
                     if symbol.kind != Word:
-                        Error_OperationNotPermitted(
-                                "Can't assign unknown type.")
+                        Error_CannotUnpack(codify(x), "Not a valid name: " & codify(symbol))
 
                 for symbol in x.a:
                     SetSym(symbol.s, y, safe=true)
@@ -1143,7 +1318,7 @@ proc defineModule*(moduleName: string) =
                 if x.a.len > y.a.len:
                     # Example: [a b]: [1]
                     # Example: [a [b]]: [1]
-                    Error_OperationNotPermitted("Missing values to unpack")
+                    Error_CannotUnpack(codify(x), "Not enough values: got " & $(y.a.len) & ", expected " & $(x.a.len))
 
                 let diff = y.a.len - x.a.len
                 var leftItems = 0
@@ -1151,29 +1326,24 @@ proc defineModule*(moduleName: string) =
                 
                 for idx, el in x.a.pairs:
                     if el.kind notin {Block, Word, String, Literal}:
-                        Error_OperationNotPermitted(
-                                "Can't assign unknown type.")
+                        Error_CannotUnpack(codify(x), "Not a valid name: " & codify(el))
                     if el.kind == Block:
                         if blockFound:
                             # Example: [[a] [b]]: [1 2]
-                            Error_OperationNotPermitted(
-                                "Can't unpack multiple slices.")
+                            Error_CannotUnpack(codify(x), "Only one slice (e.g. `[b]`) is allowed")
                         if el.a.len == 1:
                             if el.a[0].kind notin {Word, String, Literal}:
-                                Error_OperationNotPermitted(
-                                    "Can't assign unknown type.")
+                                Error_CannotUnpack(codify(x), "Not a valid name: " & codify(el.a[0]))
                         if el.a.len > 1:
                             # Example: [[a b]]: [1 2]
-                            Error_OperationNotPermitted(
-                                "Unpacking slice supports only one assignment")
+                            Error_CannotUnpack(codify(x), "A slice takes a single name, e.g. `[b]`")
                         blockFound = true
                         leftItems = idx
 
                 if not blockFound:
                     if x.a.len < y.a.len:
                         # Example: [a]: [1 2]
-                        Error_OperationNotPermitted(
-                                "Missing assign variables to unpack")
+                        Error_CannotUnpack(codify(x), "Too many values: got " & $(y.a.len) & ", expected " & $(x.a.len))
 
                     for idx, symbol in x.a.pairs:
                         SetSym(symbol.s, y.a[idx], safe=true)
@@ -1211,7 +1381,10 @@ proc defineModule*(moduleName: string) =
         },
         attrs       = {
             "distinct"  : ({Logical},"shouldn't be treated as a magic method"),
-            "public"    : ({Logical},"make method public (relevant only in modules!)")
+            "public"    : ({Logical},"make method public (relevant only in modules!)"),
+            "inline"    : ({Logical},"execute method without scope (what blocks passed to it set, stays set)"),
+            "import"    : ({Block},"import/embed given list of symbols from current environment"),
+            "export"    : ({Block},"export given symbols to parent")
         },
         returns     = {Method},
         example     = """
@@ -1253,14 +1426,41 @@ proc defineModule*(moduleName: string) =
 
         ; use `do [snowflake\add 3]` instead
         ; when running the above code from a file
+        ..........
+        counter: module [
+            run: method.public [b][ do b ]
+            runInline: method.public.inline [b][ do b ]
+        ]!
+
+        count: 0
+        counter\run [ count: count + 1 ]
+        print count             ; 0 (undone, when `run` returns)
+
+        counter\runInline [ count: count + 1 ]
+        print count             ; 1
         """:
             #=======================================================
             let isDistinct = hadAttr("distinct")
             let isPublic = hadAttr("public")
+            let isInline = hadAttr("inline")
+
+            var imports: Value = nil
+            if checkAttr("import"):
+                var ret = initOrderedTable[string,Value]()
+                for item in aImport.a:
+                    requireAttrValue("import", item, {Word, Literal})
+                    ret[item.s] = FetchSym(item.s)
+                imports = newDictionary(ret)
+
+            var exports: Value = nil
+            if checkAttr("export"):
+                requireAttrValueBlock("export", aExport, {Word, Literal})
+                exports = aExport
             
-            let argBlock {.cursor.} =
+            let argBlock =
                 if xKind == Block: 
-                    requireValueBlock(x, {Word, Literal, Type})
+                    requireValueBlock(x, {Word, Literal, Type, Block})
+                    requireParamTypes(x)
                     x.a
                 else: @[x]
 
@@ -1269,7 +1469,7 @@ proc defineModule*(moduleName: string) =
                 new(inPath)
                 inPath[] = currentF.path
 
-            push(newMethodFromDefinition(argBlock, y, isDistinct, isPublic, inPath))
+            push(newMethodFromDefinition(argBlock, y, isDistinct, isPublic, inPath, isInline, imports, exports))
 
     builtin "module",
         alias       = unaliased,
@@ -1335,6 +1535,29 @@ proc defineModule*(moduleName: string) =
         ; ~~~~~~~~~~~~~~~ Example ~~~~~~~~~~~~~~~~
         ; This is an example
         ; ~~~~~~~~~~~~~~~ Example ~~~~~~~~~~~~~~~~
+        ..........
+        ; public methods can also be called through the module,
+        ; without exporting anything (and - like all methods -
+        ; they don't see the variables of whoever calls them)
+        greeter: module [
+            hello: method.public [name][ ~"Hello, |name|!" ]
+        ]!
+
+        print greeter\hello "World"     ; Hello, World!
+        print set? 'hello               ; false
+        ..........
+        ; types defined in a module - or imported in it - are
+        ; just for the module
+        ; (those meant for everybody go outside of it)
+        bank: module [
+            define :account [owner :string]
+
+            open: method.public [name][ to :account @[name] ]
+        ]!
+
+        account: bank\open "John"
+        print account\owner             ; John
+        print defined? :account         ; false
         """:
             #=======================================================
             var definitions: ValueDict = newOrderedTable[string,Value]()
@@ -1349,8 +1572,35 @@ proc defineModule*(moduleName: string) =
                 if (let constructorMethod = generatedConstructor(x.a); not constructorMethod.isNil):
                     definitions[$ConstructorM] = constructorMethod
                 else:
-                    for k,v in newDictionary(execDictionary(x)).d:
-                        definitions[k] = v
+                    when not defined(WEB):
+                        let typeScope = moduleTypeScope(x, ownTypeScope())
+                        ModuleBodies.add(ModuleBody(
+                            dictionaries: DictSyms.len + 1,
+                            scopes: ScopeStack.len,
+                            inlineCalls: InlineCalls,
+                            imports: ImportsInProgress.len,
+                            imported: newOrderedTable[string,Value](),
+                            typeScope: typeScope
+                        ))
+                        var body: ModuleBody
+                        try:
+                            for k,v in newDictionary(execDictionary(x)).d:
+                                definitions[k] = v
+                        finally:
+                            body = ModuleBodies.pop()
+
+                        # what we imported, we can't replace with our own
+                        # (unless `.force`d: we'd be calling the wrong one)
+                        var clashes: seq[string]
+                        for k,v in body.imported.pairs:
+                            if not system.`==`(definitions.getOrDefault(k), v):
+                                clashes.add(k)
+                        if clashes.len > 0:
+                            Error_SymbolsAlreadySet(clashes)
+                    else:
+                        discard moduleTypeScope(x, ownTypeScope())
+                        for k,v in newDictionary(execDictionary(x)).d:
+                            definitions[k] = v
             elif xKind == Dictionary:
                 for k,v in x.d:
                     definitions[k] = copyValue(v)
@@ -1358,6 +1608,8 @@ proc defineModule*(moduleName: string) =
             # TODO(Core\module) should show error in case magic methods are included
             #  magic methods are of no use in that case
             #  labels: vm, error handling
+
+            scopeMethods(definitions)
             
             # Get fields
             let fieldTable = getFieldTable(definitions)
@@ -1418,13 +1670,15 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             if xKind == String:
                 when defined(BUNDLE):
-                    let (src, _) = (getBundledResource(x.s)[0], FileData)
+                    let (src, _) = getBundledOrSource(x.s)
                 else:
                     let (src, _) = getSource(x.s)
                 
                 let ret = doParse(src, isFile=false)
                 if unlikely(hadAttr("data")):
                     push(parseDataBlock(ret))
+                elif ret.a.len == 0:
+                    push(VNULL)
                 else:
                     push(ret.a[0])
             else:
@@ -1550,6 +1804,7 @@ proc defineModule*(moduleName: string) =
             discard unstack 1   ; popped 3 from the stack
         """:
             #=======================================================
+            requireNormalInteger(x)
             if Stack[0..SP-1].len < x.i: 
                 Error_StackUnderflow()
             
@@ -1599,14 +1854,13 @@ proc defineModule*(moduleName: string) =
             while true:
                 handleBranching:
                     execUnscoped(preevaledX)
-                    execUnscoped(preevaledY)
-
-                    let popped = stack.pop()
-                    let condition = not (popped.kind==Null or isFalse(popped))
-                    if condition:
-                        break
                 do:
                     discard
+                execUnscoped(preevaledY)
+
+                let popped = stack.pop()
+                if not (popped.kind==Null or isFalse(popped)):
+                    break
 
     builtin "using",
         alias       = unaliased,
@@ -1617,7 +1871,9 @@ proc defineModule*(moduleName: string) =
             "this"  : {Any},
             "body"  : {Block}
         },
-        attrs       = NoAttrs,
+        attrs       = {
+            "flat"  : ({Logical},"call the public methods of given module (or object) by their name alone, too")
+        },
         returns     = {Nothing},
         example     = """
             p: #[name: "John" surname: "Doe" age: 38]
@@ -1629,16 +1885,51 @@ proc defineModule*(moduleName: string) =
             ]
             ; John
             ; 38
+            ..........
+            html: module [
+                div: method.public [b][ ~"<div>|join do b|</div>" ]
+                p: method.public [t][ ~"<p>|t|</p>" ]
+            ]!
+
+            using.flat html [
+                print div [ @[p "Hello" p upper "world"] ]
+            ]
+            ; <div><p>Hello</p><p>WORLD</p></div>
+
+            ; (with `.flat`, a module's public methods can be called
+            ; by their name alone, for as long as the block runs)
         """:
             #=======================================================
-            prepareLeaklessOne("this")
+            let thisId = symId("this")
 
-            SetSym("this", x, safe=true)
+            if hadAttr("flat") and xKind in {Module, Object}:
+                let obj = (if xKind == Module: x.singleton else: x)
+                let words = methodsAsFunctions(obj, all=false)
 
-            let evaled: Translation = doEval(y, useStored=false)
-            execUnscoped(evaled)
+                var protected = @[thisId]
+                for k in words.keys: protected.add(symId(k))
 
-            finalizeLeaklessOne()
+                prepareLeakless(protected)
+
+                SetSymById(thisId, x, safe=true)
+                for k,v in words.pairs:
+                    SetSym(k, v)
+
+                try:
+                    let evaled: Translation = doEval(y, useStored=false)
+                    execUnscoped(evaled)
+                finally:
+                    finalizeLeakless()
+            else:
+                prepareLeaklessOne(thisId)
+
+                SetSymById(thisId, x, safe=true)
+
+                try:
+                    let evaled: Translation = doEval(y, useStored=false)
+                    execUnscoped(evaled)
+                finally:
+                    finalizeLeaklessOne()
 
     builtin "var",
         alias       = unaliased, 
@@ -1743,15 +2034,15 @@ proc defineModule*(moduleName: string) =
                     if not has.isNil:
                         blk.a = @[has] & blk.a
 
+                    let conditionStop = SP
                     execUnscoped(blk)
-                    item = stack.pop()
+                    item = popResult(conditionStop)
                 
                 if not (item.kind==Null or isFalse(item)):
-                    handleBranching:
-                        execUnscoped(arr[i+1])
-                    do:
-                        if not withAny:
-                            break
+                    requireValue(arr[i+1], {Block, Bytecode})
+                    execUnscoped(arr[i+1])
+                    if not withAny:
+                        break
                 i += 2
 
     builtin "while",
@@ -1805,10 +2096,10 @@ proc defineModule*(moduleName: string) =
                 while not (popped.kind==Null or isFalse(popped)):
                     handleBranching:
                         execUnscoped(preevaledY)
-                        execUnscoped(preevaledX)
-                        popped = stack.pop()
                     do:
                         discard
+                    execUnscoped(preevaledX)
+                    popped = stack.pop()
     
     builtin "with",
         alias       = unaliased,

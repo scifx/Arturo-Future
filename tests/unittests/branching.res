@@ -82,3 +82,19 @@ nested break: after test
 nested break: y: 1 
 nested break: after loop 2
 nested break: after loop 1
+while continue: before loop
+while continue: after loop: 3
+while continue: k: 2
+while continue: k: 4
+while continue: after loop: 5
+until continue: before loop
+until continue: after loop: 3
+when break: 1
+when break: 2
+when continue: 2
+when continue: 4
+case break: 1
+case break: 2
+case continue: 1
+case continue: 3
+case continue: 5

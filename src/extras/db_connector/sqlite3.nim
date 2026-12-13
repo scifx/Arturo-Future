@@ -10,25 +10,10 @@
 when defined(nimHasStyleChecks):
   {.push styleChecks: off.}
 
-when defined(windows):
-  when defined(nimOldDlls):
-    const Lib = "sqlite3.dll"
-  elif defined(cpu64):
-    const Lib = "sqlite3_64.dll"
-  else:
-    const Lib = "sqlite3_32.dll"
-elif defined(macosx):
-  const
-    Lib = "libsqlite3(|.0).dylib"
-else:
-  const
-    Lib = "libsqlite3.so(|.0)"
-
-when defined(staticSqlite):
-  {.pragma: mylib.}
-  {.compile("sqlite3.c", "-O3").}
-else:
-  {.pragma: mylib, dynlib: Lib.}
+# the bundled SQLite amalgamation (see sqlite/), compiled in:
+# optimized for size, since it's mostly I/O-bound anyway
+{.pragma: mylib.}
+{.compile("sqlite/sqlite3.c", "-Os").}
 
 const
   SQLITE_INTEGER* = 1
@@ -70,6 +55,9 @@ const
   SQLITE_NOTADB* = 26         # File opened that is not a database file
   SQLITE_ROW* = 100           # sqlite3_step() has another row ready
   SQLITE_DONE* = 101          # sqlite3_step() has finished executing
+  SQLITE_OPEN_READONLY* = 0x00000001
+  SQLITE_OPEN_READWRITE* = 0x00000002
+  SQLITE_OPEN_CREATE* = 0x00000004
   SQLITE_COPY* = 0
   SQLITE_CREATE_INDEX* = 1
   SQLITE_CREATE_TABLE* = 2
@@ -157,6 +145,8 @@ proc busy_handler*(para1: PSqlite3,
     importc: "sqlite3_busy_handler".}
 proc busy_timeout*(para1: PSqlite3, ms: int32): int32{.cdecl, mylib,
     importc: "sqlite3_busy_timeout".}
+proc get_autocommit*(para1: PSqlite3): int32{.cdecl, mylib,
+    importc: "sqlite3_get_autocommit".}
 proc get_table*(para1: PSqlite3, sql: cstring, resultp: var cstringArray,
                 nrow, ncolumn: var cint, errmsg: ptr cstring): int32{.cdecl,
     mylib, importc: "sqlite3_get_table".}
@@ -187,6 +177,8 @@ proc commit_hook*(para1: PSqlite3, para2: proc (para1: pointer): int32{.cdecl.},
     importc: "sqlite3_commit_hook".}
 proc open*(filename: cstring, ppDb: var PSqlite3): int32{.cdecl, mylib,
     importc: "sqlite3_open".}
+proc open_v2*(filename: cstring, ppDb: var PSqlite3, flags: int32,
+              zVfs: cstring): int32{.cdecl, mylib, importc: "sqlite3_open_v2".}
 proc open16*(filename: pointer, ppDb: var PSqlite3): int32{.cdecl, mylib,
     importc: "sqlite3_open16".}
 proc errcode*(db: PSqlite3): int32{.cdecl, mylib, importc: "sqlite3_errcode".}
@@ -380,6 +372,12 @@ proc backup_pagecount*(pBackup: PSqlite3_Backup): int32 {.cdecl, mylib, importc:
 proc backup_remaining*(pBackup: PSqlite3_Backup): int32 {.cdecl, mylib, importc: "sqlite3_backup_remaining".}
 
 proc sqlite3_sleep*(t: int64): int64 {.cdecl, mylib, importc: "sqlite3_sleep".}
+
+proc enable_load_extension*(db: PSqlite3, onof: int32): int32 {.cdecl, mylib,
+    importc: "sqlite3_enable_load_extension".}
+
+proc load_extension*(db: PSqlite3, zFile, zProc: cstring, pzErrMsg: ptr cstring): int32 {.cdecl, mylib,
+    importc: "sqlite3_load_extension".}
 
   #function sqlite3_key(db:Psqlite3; pKey:pointer; nKey:longint):longint;cdecl; external Sqlite3Lib name 'sqlite3_key';
   #function sqlite3_rekey(db:Psqlite3; pKey:pointer; nKey:longint):longint;cdecl; external Sqlite3Lib name 'sqlite3_rekey';

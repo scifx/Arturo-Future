@@ -22,15 +22,18 @@
 when not defined(WEB):
     import oids
 
+    import helpers/ffi
+
 import sequtils, strutils
 import sugar, tables, unicode
 
 import helpers/conversion
 import helpers/objects
 import helpers/ranges
+import helpers/types
 
 import vm/lib
-import vm/[errors, exec]
+import vm/[errors, exec, parse]
 
 #=======================================
 # Definitions
@@ -65,7 +68,7 @@ proc defineModule*(moduleName: string) =
                 init: constructor [nick :string]
 
                 meow: method [][
-                    print [this\nick ":" "'meow!'"
+                    print [this\nick ":" "'meow!'"]
                 ]
             ]
 
@@ -99,7 +102,9 @@ proc defineModule*(moduleName: string) =
             "type"          : {Type},
             "prototype"     : {Block, Dictionary, Type}
         },
-        attrs       = NoAttrs,
+        attrs       = {
+            "packed"    : ({Logical},"lay out fields without any padding, as a packed C struct (for binaries & native code)")
+        },
         returns     = {Nothing},
         example     = """
             ; define a simple type
@@ -130,7 +135,7 @@ proc defineModule*(moduleName: string) =
 
             ; create an object
             jd: to :person ["John" "Doe" 38]
-            print jd            ; [name:John surname:Doe dob:1986]
+            print jd            ; [name:John surname:Doe dob:1988]
             ..........
             ; define type with overloaded
             ; magic methods
@@ -154,11 +159,49 @@ proc defineModule*(moduleName: string) =
             n2: to :natural @[5]
 
             print n1 + n2           ; 8
+            ..........
+            ; methods don't see the variables of whoever calls them
+            ; (only their own, the object's & the global ones)
+            unit: "cm"
+
+            define :box [
+                init: constructor [side]
+                describe: method [][ ~"|this\side| |unit|" ]
+            ]
+
+            show: function [unit][
+                b: to :box [3]!
+                b\describe
+            ]
+
+            print show "kg"         ; 3 cm
+            ..........
+            ; a packed C struct (e.g. a file header):
+            ; every field right after the previous one
+            define.packed :header [magic :u16 size :u32]
+
+            print size to.as: :header :binary [1 2]
+            ; 6 (it would be 8 - with padding - without .packed)
+            ..........
+            ; a type defined in a module is just for the module:
+            ; whatever has the same name elsewhere is another type
+            define :point [label]
+
+            geometry: module [
+                define :point [x :integer y :integer]
+
+                origin: method.public [][ to :point [0 0] ]
+                point?: method.public [v][ is? :point v ]
+            ]!
+
+            print geometry\point? geometry\origin   ; true
+            print is? :point geometry\origin        ; false
         """:
             #=======================================================
             var definitions: ValueDict = newOrderedTable[string,Value]()
             var inherits: Value = VNULL
             var super: ValueDict = newOrderedTable[string,Value]()
+            var packed = hadAttr("packed")
 
             if yKind == Block:
                 if (let constructorMethod = generatedConstructor(y.a); not constructorMethod.isNil):
@@ -171,22 +214,26 @@ proc defineModule*(moduleName: string) =
                     definitions[k] = copyValue(v)
             else:
                 if y.tpKind == UserType:
-                    if (let yproto = getType(y.tid); not yproto.isNil):
+                    if (let yproto = getType(y); not yproto.isNil):
                         inherits = yproto.inherits
                         super = yproto.super
+                        packed = packed or yproto.packed
                         for k,v in yproto.content:
                             definitions[k] = copyValue(v)
                     else:
                         Error_UsingUndefinedType(y.tid)
                 else:
-                    # TODO(Types\define) check if inherited type is a BuiltinType
-                    #  how do we handle this?
-                    #  labels: error handling, enhancement
-                    discard
+                    # (only custom types can be the base of another)
+                    Error_UnsupportedParentType(($(y.t)).toLowerAscii())
+
+            # Its methods don't see their callers' variables
+            scopeMethods(definitions)
 
             # Get fields
             let fieldTable = getFieldTable(definitions)
-            setType(x.tid, newPrototype(x.tid, definitions, inherits, fieldTable, super))
+            let proto = newPrototype(x.tid, definitions, inherits, fieldTable, super)
+            proto.packed = packed
+            setType(x.tscope, x.tid, proto)
 
             # Debugging!!
             # push newDictionary({
@@ -251,7 +298,7 @@ proc defineModule*(moduleName: string) =
             var super = newOrderedTable[string,Value]()
 
             if x.tpKind == UserType:
-                if (let xproto = getType(x.tid); not xproto.isNil):
+                if (let xproto = getType(x); not xproto.isNil):
                     inherits = x
                     
                     for k,v in xproto.content:
@@ -271,7 +318,7 @@ proc defineModule*(moduleName: string) =
                 Error_UnsupportedParentType(($(x.t)).toLowerAscii())
 
             if yKind == Block:
-                if (let constructorMethod = generatedConstructor(y.a); not constructorMethod.isNil):
+                if (let constructorMethod = generatedDerivedConstructor(definitions.getOrDefault($ConstructorM, nil), y.a); not constructorMethod.isNil):
                     extra[$ConstructorM] = constructorMethod
                 else:
                     for k,v in newDictionary(execDictionary(y)).d:
@@ -282,7 +329,7 @@ proc defineModule*(moduleName: string) =
 
             for k,v in extra:
                 if v.kind == Method:
-                    if (let superF = super.getOrDefault(k, nil); not superF.isNil):
+                    if (let superF = super.getOrDefault(k, nil); not superF.isNil and mentionsSuper(v.mmain)):
                         definitions[k] = v.injectingSuper(superF)
                     else:
                         definitions[k] = copyValue(v)
@@ -296,9 +343,11 @@ proc defineModule*(moduleName: string) =
             else:
                 let tmpTid = x.tid & "_" & "temp"
                 
-            setType(tmpTid, newPrototype("_" & x.tid, definitions, inherits, super))
+            let proto = newPrototype("_" & x.tid, definitions, inherits, super)
+            proto.packed = getType(x).packed
+            setType(x.tscope, tmpTid, proto)
 
-            push newUserType(tmpTid)
+            push newUserType(tmpTid, x.tscope)
 
     builtin "sortable",
         alias       = unaliased,
@@ -357,7 +406,11 @@ proc defineModule*(moduleName: string) =
             "unit"      : ({String,Literal},"use given unit (for quantities)"),
             "intrepid"  : ({Logical},"convert to bytecode without error-line tracking"),
             "hsl"       : ({Logical},"convert HSL block to color"),
-            "hsv"       : ({Logical},"convert HSV block to color")
+            "hsv"       : ({Logical},"convert HSV block to color"),
+            "size"      : ({Integer},"number of bytes (or items) to read (for pointers & binaries)"),
+            "as"        : ({Type,Block},"store value as given native type (for binaries)"),
+            "big"       : ({Logical},"use big-endian byte order (for binaries)"),
+            "little"    : ({Logical},"use little-endian byte order (for binaries)")
         },
         returns     = {Any},
         example     = """
@@ -377,9 +430,9 @@ proc defineModule*(moduleName: string) =
             to :rational [1 2]            ; 1/2
             to :rational @[neg 3 5]       ; -3/5
 
-            to :boolean 0                 ; false
-            to :boolean 1                 ; true
-            to :boolean "true"            ; true
+            to :logical 0                 ; false
+            to :logical 1                 ; true
+            to :logical "true"            ; true
 
             to :literal "symbol"          ; 'symbol
             ..........
@@ -421,15 +474,60 @@ proc defineModule*(moduleName: string) =
 
             to :color .hsl [255 0.2 0.4]
             ; => #5C527A
+            ..........
+            ; reading native values from a :binary
+            ; (in native byte order)
+            b: to :binary [1 0 0 0 2 0]
+
+            to :u32 b                       ; 1
+            to [:u16] b                     ; [1 0 2]
+            to.size: 2 [:u16] b             ; [1 0]
+
+            define :pair [a :u8 b :u8]
+            to :pair b                      ; [a:1 b:0]
+            ..........
+            ; storing values as native types
+            to.as: :u32 :binary 1000        ; E8 03 00 00
+            to.as: [:i16] :binary [1 2]     ; 01 00 02 00
+            ..........
+            ; or in a specific byte order
+            to.big :u16 to :binary [1 2]    ; 258
+            to.little :u16 to :binary [1 2] ; 513
+
+            to.big.as: :u32 :binary 1000    ; 00 00 03 E8
         """:
             #=======================================================
+            when not defined(WEB):
+                template swappedBytes(): bool =
+                    # `.big` or `.little`: is it the opposite of ours?
+                    let big = hadAttr("big")
+                    let little = hadAttr("little")
+                    (big and cpuEndian == littleEndian) or (little and cpuEndian == bigEndian)
+
+                if yKind==Pointer and not (xKind==Type and x.tpKind==BuiltinType and x.t in {Pointer, Any}):
+                    let size = if checkAttr("size"): (requireNormalInteger(aSize); aSize.i) else: -1
+                    push readPointer(x, y, size)
+                    return
+
+                if yKind==Binary and ((xKind==Type and x.tpKind==UserType) or xKind==Block):
+                    let size = if checkAttr("size"): (requireNormalInteger(aSize); aSize.i) else: -1
+                    push readBinary(x, y, size, swappedBytes())
+                    return
+
+                if checkAttr("as"):
+                    if not (xKind==Type and x.tpKind==BuiltinType and x.t==Binary):
+                        Error_InvalidNativeType($(aAs), "`.as:` is only for converting to :binary, e.g. `to.as: :u32 :binary 1000`")
+                    push writeBinary(aAs, y, swappedBytes())
+                    return
+
             if xKind==Type:
                 let tp = x.t
                 push convertedValueToType(x, y, tp, popAttr("format"))
             else:
                 var ret: ValueArray
+                if unlikely(x.a.len == 0 or x.a[0].kind != Type):
+                    Error_InvalidValue(currentBuiltinName, "", codify(x), "a :type, or a block with one (e.g. `[:integer]`)")
                 let elem {.cursor.} = x.a[0]
-                requireValue(elem, {Type})
                 let tp = elem.t
 
                 if yKind==String:
@@ -440,6 +538,8 @@ proc defineModule*(moduleName: string) =
                         for item in y.a:
                             ret.add(convertedValueToType(elem, item, tp, aFormat))
                     else:
+                        if yKind != Range:
+                            Error_IncompatibleValueType(currentBuiltinName, valueKind(y), ":block, :range or :string")
                         for item in items(y.rng):
                             ret.add(convertedValueToType(elem, item, tp, aFormat))
 
@@ -463,7 +563,7 @@ proc defineModule*(moduleName: string) =
             if xKind != Object:
                 push(newType(xKind))
             else:
-                push(newUserType(x.proto.name))
+                push(newUserType(x.proto.name, x.proto.scope))
 
     #----------------------------
     # Predicates
@@ -625,7 +725,7 @@ proc defineModule*(moduleName: string) =
         attrs       = NoAttrs,
         returns     = {Logical},
         example     = """
-            database? open "my.db"
+            database? connect "my.db"
             ; => true
         """:
             #=======================================================
@@ -685,14 +785,13 @@ proc defineModule*(moduleName: string) =
                 if x.tpKind == BuiltinType:
                     push(VTRUE)
                 else:
-                    push(newLogical(not getType(x.tid).isNil))
+                    push(newLogical(not getType(x).isNil))
             else:
                 try:
                     discard parseEnum[ValueKind](x.s.capitalizeAscii())
                     push(VTRUE)
                 except:
-                    let tp = getType(x.s, safe=true)
-                    push(newLogical(not (tp.isNil or tp == NoPrototypeFound)))
+                    push(newLogical(not getType(x.s, currentTypeScope()).isNil))
 
     builtin "dictionary?",
         alias       = unaliased, 
@@ -741,7 +840,7 @@ proc defineModule*(moduleName: string) =
         example     = """
             errorKind? to :errorKind "Some error kind"
             ; => true
-            errorKind? genericError
+            errorKind? valueError
             ; => true
         """:
             #=======================================================
@@ -811,64 +910,17 @@ proc defineModule*(moduleName: string) =
             is? :integer "boom"       ; => false
 
             is? [:string] ["one" "two"]     ; => true
-            is? [:integer] [1 "two]         ; => false
+            is? [:integer] [1 "two"]        ; => false
+
+            is? [3 :integer] [1 2 3]        ; => true
+            is? [3 :integer] [1 2]          ; => false
+            ..........
+            is? :u8 200               ; => true
+            is? :u8 300               ; => false
+            is? :f32 1.5              ; => true
         """:
             #=======================================================
-            if yKind != Object:
-                if xKind == Type:
-                    if x.t == Any:
-                        push(VTRUE)
-                    else:
-                        push(newLogical(x.t == yKind))
-                else:
-                    let elem {.cursor.} = x.a[0]
-                    requireValue(elem, {Type})
-
-                    let tp = elem.t
-                    var res = true
-                    if tp != Any:
-                        if yKind != Block: 
-                            res = false
-                        else:
-                            if y.a.len==0: 
-                                res = false
-                            else:
-                                for item in y.a:
-                                    if tp != item.kind:
-                                        res = false
-                                        break
-                    push newLogical(res)
-            else:
-                if x.t in {Object,Any} and x.tpKind == BuiltinType:
-                    push(VTRUE)
-                else:
-                    if x.tpKind == BuiltinType:
-                        push(VFALSE)
-                    else:
-                        let givenPrototype = getType(x.tid, safe=true)
-                        if givenPrototype == NoPrototypeFound:
-                            push(VFALSE)
-                        else:
-                            var found = false
-                            var currentPrototype = y.proto
-                            while true:
-                                # TODO(Types\is?) better inheritance identification needed
-                                #  right now, we're merely comparing the names of the prototypes
-                                #  but what if the prototype has been redefined in the meantime?
-                                #  we actually have to implement a proper `==` overload for 
-                                #  Prototype values!
-                                #  labels: bug, values
-                                if currentPrototype.name == givenPrototype.name:
-                                    found = true
-                                    break
-
-                                if y.proto.inherits == VNULL: break
-                                if (let newProto = getType(y.proto.inherits.tid, safe=true); newProto != NoPrototypeFound):
-                                    currentPrototype = newProto
-                                else:
-                                    break
-
-                            push(newLogical(found))
+            push(newLogical(isOfType(x, y)))
 
     builtin "floating?",
         alias       = unaliased, 
@@ -992,7 +1044,7 @@ proc defineModule*(moduleName: string) =
             method? greet
             ; => true
             
-            method? reply
+            method? var 'reply
             ; => false
         """:
             #=======================================================
@@ -1102,8 +1154,8 @@ proc defineModule*(moduleName: string) =
         },
         returns     = {Logical},
         example     = """
-            print quantity? 1:m         ; true
-            print quantity? 2:yd2       ; true    
+            print quantity? 1`m         ; true
+            print quantity? 2`yd2       ; true    
 
             print quantity? 3           ; false 
         """:
@@ -1173,6 +1225,23 @@ proc defineModule*(moduleName: string) =
         """:
             #=======================================================
             push(newLogical(xKind==Regex))
+
+    builtin "pointer?",
+        alias       = unaliased, 
+        op          = opNop,
+        rule        = PrefixPrecedence,
+        description = "checks if given value is of type :pointer",
+        args        = {
+            "value" : {Any}
+        },
+        attrs       = NoAttrs,
+        returns     = {Logical},
+        example     = """
+            pointer? allocate 16
+            ; => true
+        """:
+            #=======================================================
+            push(newLogical(xKind==Pointer))
 
     builtin "socket?",
         alias       = unaliased, 

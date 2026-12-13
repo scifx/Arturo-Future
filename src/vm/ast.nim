@@ -18,9 +18,6 @@
 # TODO(VM/ast) show warning in case `else` is preceded by `if` - and not `if?`
 #  labels: vm, ast, enhancement, error handling
 
-# TODO(VM/ast) make sure all left-right checking are not Newlines
-#  labels: vm, ast, enhancement, unit-test
-
 # TODO(VM/ast) make it so that pipes work inside arrow blocks
 #  something like this could/should be working:
 #  ```red
@@ -37,13 +34,11 @@
 #=======================================
 
 import sequtils, strutils
-import sugar, tables, unicode, std/with
+import tables, unicode, std/with
 
 import vm/[globals, values/value, values/comparison, values/operators, values/types]
 import vm/values/printable
 import vm/values/custom/[vbinary, vcolor, vlogical, vquantity, vsymbol, vversion]
-
-import vm/profiler
 
 import vm/bytecode
 #=======================================
@@ -55,8 +50,6 @@ type
     NodeKind* = enum
         RootNode            # Root node of the AST
 
-        NewlineNode         # Newline node
-        
         # TerminalNode
         ConstantValue       # Terminal node of the AST containing a value
         VariableLoad        # Load a variable
@@ -72,11 +65,10 @@ type
     NodeArray* = seq[Node]
 
     Node* = ref object
+        line*: uint32
         case kind*: NodeKind:
             of RootNode, ConstantValue, VariableLoad:
                 discard
-            of NewlineNode:
-                line*: uint32
             else:
                 op*: OpCode
                 arity*: int8
@@ -87,6 +79,13 @@ type
         children*: NodeArray
 
     NodeObj = typeof(Node()[])
+
+var
+    NodeLine {.global.}: uint32 = 0
+
+func currentNodeLine(): uint32 {.inline.} =
+    {.cast(noSideEffect).}:
+        result = NodeLine
 
 #=======================================
 # Compile-Time Warnings
@@ -109,13 +108,44 @@ var
     PipeParent : Node
     CanStore   : bool
 
+    # paths compiled as plain lookups, as what they led to
+    # was not a function or a method - at that moment
+    TrackedPaths* : seq[TrackedPath]
+    TrackPaths* : bool     # (no need to, if the code won't be used again)
+
+    # the params of the function whose body we're processing:
+    # whatever they hold, they're not to be bound to a fixed builtin
+    # opcode, since the very same compiled body is used for every call
+    FunctionParams : seq[string]
+
+template newCodeBlock(items: ValueArray): Value =
+    ## A block made out of the code being compiled
+    ## (scoped code's blocks are scoped code too)
+    let codeBlock = newBlock(items)
+    if unlikely(ScopedCode): codeBlock.scoped = true
+    codeBlock
+
+template newCodeInline(items: ValueArray): Value =
+    let codeInline = newInline(items)
+    if unlikely(ScopedCode): codeInline.scoped = true
+    codeInline
+
+proc getArity(s: string): int8 {.inline.} =
+    ## get the arity of given symbol, or -1 if it's not a function:
+    ## first check what the code being compiled has (re)defined,
+    ## and then the actual symbol table
+    if TmpArities.len > 0:
+        let overlaid = TmpArities.getOrDefault(s, -2)
+        if overlaid != -2: return overlaid
+    var v = Syms.getOrDefault(s, nil)
+    if unlikely(ScopedCode): v = unshadowed(symId(s), v)
+    result = if not v.isNil and v.kind == Function: v.arity else: -1
+
 #=======================================
 # Constants
 #=======================================
 
 const
-    NoStartingLine  = 1896618966'u32
-
     TerminalNode*   : set[NodeKind] = {ConstantValue, VariableLoad}
     CallNode*       : set[NodeKind] = {AttributeNode..SpecialCall}
 
@@ -123,7 +153,7 @@ const
 # Forward declarations
 #=======================================
 
-proc dumpNode*(node: Node, level = 0, single: static bool=false, showNewlines: static bool=false): string 
+proc dumpNode*(node: Node, level = 0, single: static bool=false): string 
 
 #=======================================
 # Helpers
@@ -141,7 +171,7 @@ func setOnlyChild(node: Node, child: Node)  =
 func addChild*(node: Node, child: Node)  =
     child.parent = node
     node.children.add(child)
-    if node.kind in CallNode and child.kind notin {NewlineNode, AttributeNode}:
+    if node.kind in CallNode and child.kind != AttributeNode:
         node.params += 1
 
 func addChildToFront*(node: Node, child: Node): int  =
@@ -151,7 +181,7 @@ func addChildToFront*(node: Node, child: Node): int  =
 
     child.parent = node
     node.children.insert(child, result)
-    if node.kind in CallNode and child.kind notin {NewlineNode, AttributeNode}:
+    if node.kind in CallNode and child.kind != AttributeNode:
         node.params += 1
 
 func addChildren*(node: Node, children: openArray[Node])  =
@@ -165,7 +195,17 @@ func addChildren*(node: Node, children: openArray[Node])  =
 #         node.parent.children.delete(node.parent.children.find(node))
 #         node.parent = nil
 
+proc isFoldable(v: Value): bool {.inline.} =
+    # a folded constant has to be something that could
+    # also be written as a literal (e.g. so that it can be
+    # stored in a bytecode file): negative numbers & 
+    # non-finite floats cannot - except for -1, which
+    # has its own opcode anyway (and never becomes a constant)
+    if v.kind == Floating: (v.f >= 0.0 and v.f != Inf) or v.f == -1.0
+    else: not (v < I0) or (v.iKind == NormalInteger and v.i == -1)
+
 proc replaceNode(node: Node, newNode: Node) =
+    newNode.line = node.line
     newNode.parent = node.parent
     node.parent.children[node.parent.children.find(node)] = newNode
 
@@ -176,10 +216,7 @@ proc replaceNode(node: Node, newNode: Node) =
 #     node.parent.children.insert(newNode, node.parent.children.find(node)+1)
 
 proc isLastChild(node: Node): bool =
-    var j = node.parent.children.len-1
-    while j >= 0 and node.parent.children[j].kind == NewlineNode:
-        j -= 1
-    return node.parent.children[j] == node
+    return node.parent.children[^1] == node
 
 #------------------------
 # Iterators
@@ -220,6 +257,7 @@ template newRootNode(): Node =
 
 template newTerminalNode(kn: NodeKind, va: Value): Node =
     Node(
+        line: currentNodeLine(),
         kind: kn,
         value: va
     )
@@ -232,6 +270,7 @@ template newVariable(v: Value): Node =
 
 template newCallNode(kn: NodeKind, ar: int8, va: Value, oper: OpCode = opNop): Node =
     Node(
+        line: currentNodeLine(),
         kind: kn,
         arity: ar,
         op: oper,
@@ -239,10 +278,8 @@ template newCallNode(kn: NodeKind, ar: int8, va: Value, oper: OpCode = opNop): N
     )
 
 func copyNode(node: Node): Node =
-    result = Node(kind: node.kind)
+    result = Node(kind: node.kind, line: node.line)
     case node.kind:
-        of NewlineNode:
-            result.line = node.line
         of ConstantValue, VariableLoad:
             result.value = node.value
         else:
@@ -260,22 +297,12 @@ proc processBlock*(
     root: Node, 
     blok: Value, 
     start = 0, 
-    startingLine: uint32 = NoStartingLine, 
     asDictionary: bool = false, 
     asFunction: bool = false, 
     processingArrow: static bool = false
 ): int =
     var i: int = start
     var nLen: int = blok.a.len
-
-    var currentLine: uint32 = 
-        if startingLine == NoStartingLine:
-            if i < nLen:
-                blok.a[i].ln
-            else:
-                0
-        else:
-            startingLine
 
     var current = root
 
@@ -303,18 +330,17 @@ proc processBlock*(
         if left.kind == ConstantValue and left.value.kind in {Integer, Floating}:
             # Constant folding
             if right.kind == ConstantValue and right.value.kind in {Integer, Floating}:
-                hookOptimProfiler("add (CF)")
-                target.replaceNode(newConstant(left.value + right.value))
+                let folded = left.value + right.value
+                if folded.isFoldable:
+                    target.replaceNode(newConstant(folded))
             # Convert 1 + X -> inc X
             elif right.kind==VariableLoad and left.kind==ConstantValue and isPlainOne(left.value):
-                hookOptimProfiler("add (inc)")
                 target.op = opInc
                 target.arity = 1
                 target.setOnlyChild(right)
         
         # Convert X + 1 -> inc X
         elif left.kind==VariableLoad and right.kind==ConstantValue and isPlainOne(right.value):
-            hookOptimProfiler("add (inc)")
             target.op = opInc
             target.arity = 1
             target.setOnlyChild(left)
@@ -323,7 +349,6 @@ proc processBlock*(
         #         X + Y * X -> X * (Y + 1)
         elif left.kind == VariableLoad and right.op == opMul:
             if right.children[0].kind == VariableLoad and right.children[0].value == left.value:
-                hookOptimProfiler("add (distributive)")
                 target.op = opMul
                 if right.children[1].kind == ConstantValue and right.children[1].value.kind in {Integer, Floating}:
                     right.replaceNode(newConstant(right.children[1].value + I1))
@@ -332,7 +357,6 @@ proc processBlock*(
                     right.children[0].kind = ConstantValue
                     right.children[0].value = newInteger(1)
             elif right.children[1].kind == VariableLoad and right.children[1].value == left.value:
-                hookOptimProfiler("add (distributive)")
                 target.op = opMul
                 if right.children[0].kind == ConstantValue and right.children[0].value.kind in {Integer, Floating}:
                     right.replaceNode(newConstant(right.children[0].value + I1))
@@ -345,7 +369,6 @@ proc processBlock*(
         #         (Y * X) + X -> (Y + 1) * X
         elif right.kind == VariableLoad and left.op == opMul:
             if left.children[0].kind == VariableLoad and left.children[0].value == right.value:
-                hookOptimProfiler("add (distributive)")
                 target.op = opMul
                 if left.children[1].kind == ConstantValue and left.children[1].value.kind in {Integer, Floating}:
                     left.replaceNode(newConstant(left.children[1].value + I1))
@@ -354,7 +377,6 @@ proc processBlock*(
                     left.children[0].kind = ConstantValue
                     left.children[0].value = newInteger(1)
             elif left.children[1].kind == VariableLoad and left.children[1].value == right.value:
-                hookOptimProfiler("add (distributive)")
                 target.op = opMul
                 if left.children[0].kind == ConstantValue and left.children[0].value.kind in {Integer, Floating}:
                     left.replaceNode(newConstant(left.children[0].value + I1))
@@ -368,11 +390,11 @@ proc processBlock*(
         var right = target.children[1]
 
         if left.kind == ConstantValue and left.value.kind in {Integer,Floating} and right.kind == ConstantValue and right.value.kind in {Integer,Floating}:
-            hookOptimProfiler("sub (CF)")
             # Constant folding
-            target.replaceNode(newConstant(left.value - right.value))
+            let folded = left.value - right.value
+            if folded.isFoldable:
+                target.replaceNode(newConstant(folded))
         elif left.kind == VariableLoad and right.kind == ConstantValue and isPlainOne(right.value):
-            hookOptimProfiler("sub (dec)")
             # Convert X - 1 -> dec X
             target.op = opDec
             target.arity = 1
@@ -384,8 +406,9 @@ proc processBlock*(
 
         if left.kind == ConstantValue and left.value.kind in {Integer,Floating} and 
            right.kind == ConstantValue and right.value.kind in {Integer,Floating}:
-            hookOptimProfiler("other (CF)")
-            target.replaceNode(newConstant(op(left.value,right.value)))
+            let folded = op(left.value,right.value)
+            if folded.isFoldable:
+                target.replaceNode(newConstant(folded))
 
     proc optimizeAppend(target: var Node)  =
         var left = target.children[0]
@@ -394,7 +417,6 @@ proc processBlock*(
         if left.kind == ConstantValue and left.value.kind == String:
             # Constant folding
             if right.kind == ConstantValue and right.value.kind == String:
-                hookOptimProfiler("append (CF)")
                 target.replaceNode(newConstant(newString(left.value.s & right.value.s)))
 
     proc optimizeTo(target: var Node)  =
@@ -402,13 +424,11 @@ proc processBlock*(
 
         if left.kind == ConstantValue and left.value.kind==Type:
             if left.value.t == Integer:
-                hookOptimProfiler("to (:integer)")
                 # convert `to :integer` -> opToI
                 target.op = opToI
                 target.arity = 1
                 target.children.delete(0)
             elif left.value.t == String:
-                hookOptimProfiler("To (:string)")
                 # convert `to :string` -> opToS
                 target.op = opToS
                 target.arity = 1
@@ -416,7 +436,6 @@ proc processBlock*(
 
     proc optimizeReturn(target: var Node)  =
         if isLastChild(target):
-            hookOptimProfiler("return (eliminate last)")
             # Replace last return
             var left = target.children[0]
             target.replaceNode(left)
@@ -425,18 +444,39 @@ proc processBlock*(
         var child = target.children[0]
 
         if child.kind in CallNode and child.op == opFunc:
-            var startIndex = 0
-            while child.children[startIndex].kind == NewlineNode:
-                startIndex += 1
+            let params {.cursor.} = child.children[0]
 
-            let params {.cursor.} = child.children[startIndex]
-
-            if params.value.kind == Literal:
+            if params.value.isNil:
+                # params built by an expression (e.g. `@[...]`):
+                # arity not known at this point
+                discard
+            elif params.value.kind == Literal:
                 TmpArities[target.value.s] = 1
             elif params.value.kind == Block:
-                TmpArities[target.value.s] = int8(params.value.a.countIt(it.kind != Type))
+                TmpArities[target.value.s] = int8(params.value.a.countIt(it.kind != Type and not isTypeSpec(it)))
+        elif child.kind == OtherCall and child.value.s == "foreign" and "foreign" notin FunctionParams and not TmpArities.hasKey("foreign"):
+            # `x: foreign 'sym [params] :ret` -
+            # the arity is what the params say: names (or literals),
+            # along with an open `...` that takes a block of values
+            var params: Node = nil
+            var idx = 0
+            for subnode in child.children:
+                if subnode.kind == AttributeNode: continue
+                if idx == 1:
+                    params = subnode
+                    break
+                idx += 1
+
+            if params.isNil or params.kind != ConstantValue or params.value.kind != Block:
+                TmpArities[target.value.s] = -1
+            else:
+                let items {.cursor.} = params.value.a
+                var arity = items.countIt(it.kind in {Word, Literal})
+                if items.len > 0 and items[^1].kind == Symbol and items[^1].m == longellipsis:
+                    arity += 1
+                TmpArities[target.value.s] = int8(arity)
         else:
-            TmpArities.del(target.value.s)
+            TmpArities[target.value.s] = -1
  
     #------------------------
     # Helper Functions
@@ -492,6 +532,8 @@ proc processBlock*(
                         when processingArrow:
                             ArrowBlock[^1].add(nextNode)
                         i += 1
+                        if nextNode.ln != 0:
+                            NodeLine = nextNode.ln
                         target.addCall(aliased.name.s, fun=symfunc)
 
     proc getCallNode(name: string, arity: int8 = -1, fun: Value = nil): Node =
@@ -499,7 +541,8 @@ proc processBlock*(
 
         var fn {.cursor.}: Value =
             if fun.isNil:
-                Syms.getOrDefault(name, nil)
+                if unlikely(ScopedCode): unshadowed(symId(name), Syms.getOrDefault(name, nil))
+                else: Syms.getOrDefault(name, nil)
             else:
                 fun
 
@@ -511,7 +554,7 @@ proc processBlock*(
 
         var op: OpCode = opNop
 
-        if (not fn.isNil) and fn.fnKind == BuiltinFunction:
+        if (not fn.isNil) and fn.fnKind == BuiltinFunction and name notin FunctionParams:
             if (op = fn.op; op != opNop):
                 callType = 
                     if op in {opIf, opUnless, opSwitch, opWhile}:
@@ -519,11 +562,10 @@ proc processBlock*(
                     else:
                         BuiltinCall
 
-        var v: Value =
-            if callType == OtherCall: 
-                newWord(name)
-            else:
-                nil
+        # (builtin calls don't need it to be called, but
+        # it's how we know which function was given any
+        # attributes that it didn't use - see: `opClearA`)
+        let v: Value = newWord(name)
 
         result = newCallNode(callType, ar, v, op)
 
@@ -567,9 +609,6 @@ proc processBlock*(
             when isLabel:
                 target.rollThrough()
 
-    proc addNewline(target: var Node) =
-        target.addChild(Node(kind: NewlineNode, line: currentLine))
-
     proc addTerminal(target: var Node, node: Node) =
         with target:
             rewindCallBranches()
@@ -591,41 +630,54 @@ proc processBlock*(
         else:
             target.rewindCallBranches(optimize=true)
 
+    proc rememberPath(path: ValueArray, args: int8 = NotACall) =
+        ## The very same compiled code may run again, with the path's
+        ## root being something else (e.g. a function's param)
+        if not TrackPaths or path[0].kind != Word: return
+        # (`this` always is an object of the same type)
+        if args == NotACall and path[0].s == "this": return
+        for part in path:
+            if part.kind notin {Word, Literal, String, Integer}: return
+        for known in TrackedPaths:
+            if known.path == path: return
+        TrackedPaths.add(newTrackedPath(path, args))
+
     proc addPath(target: var Node, val: Value, isLabel: static bool=false) =
         when not isLabel:
-            if (let actualMethod = CheckCallablePath(val.p); (not actualMethod.isNil) and actualMethod.kind in {Function,Method}):
-                var methodInvocation: Node
-                var ar: int8
-                var limitArity: int8
-                CanStore = false
-                if actualMethod.kind == Method:
-                    ar = actualMethod.marity
-                    limitArity = 2
-                    methodInvocation = newCallNode(BuiltinCall, ar + 1, nil, opInvokeM)
-                    methodInvocation.addChild(newConstant(actualMethod))
-                    methodInvocation.addChild(newConstant(FetchPathSym(val.p[0..^2])))
-                else:
-                    ar = actualMethod.arity
-                    limitArity = 1
-                    methodInvocation = newCallNode(BuiltinCall, ar + 1, nil, opInvokeF)
-                    methodInvocation.addChild(newConstant(actualMethod))
+            if (let args = argsTaken(CheckCallablePath(val.p)); args != NotACall):
+                # (the path is followed when it's time to call it,
+                # since it may be a different object every time)
+                var invocation = newCallNode(BuiltinCall, args + 1, nil, opInvoke)
+                invocation.addChild(newConstant(val))
 
-                if ar >= limitArity:
-                    target.addChild(methodInvocation)
+                if args > 0:
+                    target.addChild(invocation)
                     target.rollThrough()
                 else:
-                    target.addTerminal(methodInvocation)
-               
+                    target.addTerminal(invocation)
+
+                rememberPath(val.p, args)
                 return
 
+            rememberPath(val.p)
+
         let basePath {.cursor.} = val.p[0]
+
+        # `(...)\path`: the root is an expression
+        var baseNodes: seq[Node]
+        if basePath.kind == Inline:
+            var subNode = newRootNode()
+            discard subNode.processBlock(basePath, asDictionary=false)
+            baseNodes = subNode.children
 
         # Both `a\b` and `a\b:` must resolve their *base* the same way:
         # if it's a 0-arity function (like `env` or `config`), it has to be
         # called, so that we get the actual value to index into - otherwise
         # we'd be trying to index into the function value itself.
         var baseNode =
-            if TmpArities.getOrDefault(basePath.s, -1) == 0:
+            if basePath.kind == Inline:
+                nil
+            elif getArity(basePath.s) == 0:
                 newCallNode(OtherCall, 0, basePath)
             else:
                 newVariable(basePath)
@@ -641,11 +693,14 @@ proc processBlock*(
             else:
                 let newNode = newCallNode(BuiltinCall, 2, nil, opGet)
             
-            newNode.addChild(baseNode)
+            if baseNode.isNil:
+                newNode.addChildren(baseNodes)
+            else:
+                newNode.addChild(baseNode)
             
             if val.p[i].kind==Block:
                 var subNode = newRootNode()
-                discard subNode.processBlock(val.p[i], startingLine=currentLine, asDictionary=false)
+                discard subNode.processBlock(val.p[i], asDictionary=false)
                 newNode.addChildren(subNode.children)
             else:
                 newNode.addChild(newConstant(val.p[i]))
@@ -664,8 +719,10 @@ proc processBlock*(
         if i < nLen - 1:
             var nextNode {.cursor.} = blok.a[i+1]
             if nextNode.kind == Word:
-                if (let funcArity = TmpArities.getOrDefault(nextNode.s, -1); funcArity != -1):
+                if (let funcArity = getArity(nextNode.s); funcArity != -1):
                     i += 1
+                    if nextNode.ln != 0:
+                        NodeLine = nextNode.ln
 
                     target.rewindCallBranches()
 
@@ -673,9 +730,6 @@ proc processBlock*(
                     var toWrap: Node
 
                     var lastChild: Node = target.children[toSpot]
-                    while lastChild.kind==NewlineNode:
-                        toSpot -= 1
-                        lastChild = target.children[toSpot]
                     
                     toWrap = lastChild
 
@@ -720,15 +774,60 @@ proc processBlock*(
 
     proc addInline(target: var Node, val: Value) =
         var subNode = newRootNode()
-        discard subNode.processBlock(val, startingLine=currentLine, asDictionary=false)
+        discard subNode.processBlock(val, asDictionary=false)
 
         target.addTerminals(subNode.children)
 
-    proc addArrowBlock(target: var Node, val: Value) =
-        var subNode = newRootNode()
-        i = subNode.processBlock(val, start=i+1, startingLine=currentLine, asDictionary=false, processingArrow=true)
+    proc getBlockParams(call: Node): seq[string] =
+        ## the names of the params, for the block we are about to
+        ## give to this call - e.g. `x`, in `map 1..10 'x -> ...`
+        ##
+        ## whether it takes any, is something only the function itself 
+        ## knows (see: `namesParams`)
+        if call.kind notin {OtherCall, BuiltinCall} or call.params != call.arity - 1 or
+           call.value.isNil or call.value.kind != Word or call.value.s in TmpArities: return
 
-        let poppedArrowBlock = newBlock(ArrowBlock.pop())
+        let fn {.cursor.} = Syms.getOrDefault(call.value.s, nil)
+        if fn.isNil or fn.kind != Function or fn.fnKind != BuiltinFunction or 
+           not fn.funcType.namesParams: return
+
+        proc addNames(names: var seq[string], v: Value) =
+            if v.isNil: return
+            if v.kind == Literal: names.add(v.s)
+            elif v.kind == Block:
+                for item in v.a:
+                    if item.kind in {Word, Literal}: names.add(item.s)
+
+        var params {.cursor.}: Node = nil
+        for child in call.children:
+            if child.kind == AttributeNode:
+                # one more name, e.g. `loop.with:'i`
+                if child.children.len > 0 and (let v = child.children[0].value; 
+                   not v.isNil and v.kind == Literal):
+                    result.add(v.s)
+            else:
+                params = child
+
+        if not params.isNil and params.kind == ConstantValue:
+            result.addNames(params.value)
+
+    proc addArrowBlock(target: var Node, val: Value) =
+        # inside the block, its params are just values -
+        # even if there is a function with the same name
+        var shadowed: seq[(string, int8)]
+        for param in target.getBlockParams():
+            shadowed.add((param, TmpArities.getOrDefault(param, -2)))
+            TmpArities[param] = -1
+
+        var subNode = newRootNode()
+        i = subNode.processBlock(val, start=i+1, asDictionary=false, processingArrow=true)
+
+        for j in countdown(shadowed.high, 0):
+            let (param, arity) = shadowed[j]
+            if arity == -2: TmpArities.del(param)
+            else: TmpArities[param] = arity
+
+        let poppedArrowBlock = newCodeBlock(ArrowBlock.pop())
         when processingArrow:
             ArrowBlock[^1].add(poppedArrowBlock)
     
@@ -746,22 +845,40 @@ proc processBlock*(
         if subnode.kind==Block:
             # replace ampersand symbols, 
             # sequentially, with arguments
-            var idx = 0
+            # (also inside nested blocks/inlines - but not
+            # inside the block of another `=>`)
             var fnd: int8 = 0
-            while idx<subnode.a.len:
-                if (subnode.a[idx]).isSymbol(ampersand):
-                    let arg = newWord("_" & $(fnd))
-                    argblock.add(arg)
-                    subblock.add(arg)
-                    fnd += 1
-                else:
-                    subblock.add(subnode.a[idx])
-                idx += 1
+            proc replaceAmpersands(items: ValueArray): ValueArray =
+                var idx = 0
+                while idx<items.len:
+                    let item {.cursor.} = items[idx]
+                    if item.isSymbol(ampersand):
+                        let arg = newWord("_" & $(fnd))
+                        argblock.add(arg)
+                        result.add(arg)
+                        fnd += 1
+                    elif item.kind in {Block, Inline} and 
+                         not (idx > 0 and items[idx-1].isSymbol(thickarrowright)):
+                        let before = fnd
+                        let replaced = replaceAmpersands(item.a)
+                        if fnd == before:
+                            result.add(item)
+                        else:
+                            let newItem = 
+                                if item.kind == Block: newCodeBlock(replaced)
+                                else: newCodeInline(replaced)
+                            newItem.ln = item.ln
+                            result.add(newItem)
+                    else:
+                        result.add(item)
+                    idx += 1
+
+            subblock = replaceAmpersands(subnode.a)
         else:
             subblock = @[subnode]
             if subnode.kind==Word:
                 # check if it's a function
-                if (let funcArity = TmpArities.getOrDefault(subnode.s, -1); funcArity != -1):
+                if (let funcArity = getArity(subnode.s); funcArity != -1):
                     # automatically "push" all its required arguments
                     for j in 0..(funcArity-1):
                         let arg = newWord("_" & $(j))
@@ -771,19 +888,19 @@ proc processBlock*(
         if argblock.len == 1:
             when processingArrow:
                 ArrowBlock[^1].add(newLiteral(argblock[0].s))
-                ArrowBlock[^1].add(newBlock(subblock))
+                ArrowBlock[^1].add(newCodeBlock(subblock))
             target.addTerminals([
                 newConstant(newLiteral(argblock[0].s)),
-                newConstant(newBlock(subblock))
+                newConstant(newCodeBlock(subblock))
             ])
         else:
             when processingArrow:
-                ArrowBlock[^1].add(newBlock(argblock))
-                ArrowBlock[^1].add(newBlock(subblock))
+                ArrowBlock[^1].add(newCodeBlock(argblock))
+                ArrowBlock[^1].add(newCodeBlock(subblock))
 
             target.addTerminals([
-                newConstant(newBlock(argblock)),
-                newConstant(newBlock(subblock))
+                newConstant(newCodeBlock(argblock)),
+                newConstant(newCodeBlock(subblock))
             ])
 
         i += 1
@@ -795,15 +912,14 @@ proc processBlock*(
     while i < nLen:
         let item = blok.a[i]
 
-        if item.ln != currentLine:
-            currentLine = item.ln
-            current.addNewline()
+        if item.ln != 0:
+            NodeLine = item.ln
 
         case item.kind:
             of Word:
                 when processingArrow: ArrowBlock[^1].add(item)
                 
-                var funcArity = TmpArities.getOrDefault(item.s, -1)
+                var funcArity = getArity(item.s)
                 if funcArity != -1:
                     current.addCall(item.s, funcArity)
                 else:
@@ -853,7 +969,7 @@ proc processBlock*(
                             subblock.add(blok.a[i])
                             inc(i)
                         
-                        current.addTerminal(newConstant(newBlock(subblock)))
+                        current.addTerminal(newConstant(newCodeBlock(subblock)))
                             
                     of arrowright       : 
                         current.addArrowBlock(blok)
@@ -872,7 +988,12 @@ proc processBlock*(
                             inc(i)
 
                         let doMagic = newCallNode(BuiltinCall, 1, nil, opExec)
-                        doMagic.addChild(newConstant(newBlock(subblock)))
+                        # (in a dictionary - or a module, or a type - the rest
+                        # still goes in there: it's given as an Inline)
+                        if asDictionary:
+                            doMagic.addChild(newConstant(newCodeInline(subblock)))
+                        else:
+                            doMagic.addChild(newConstant(newCodeBlock(subblock)))
                         
                         current.addChild(doMagic)
 
@@ -931,7 +1052,7 @@ proc processBlock*(
 # Output
 #=======================================
 
-proc dumpNode*(node: Node, level = 0, single: static bool = false, showNewlines: static bool = false): string =
+proc dumpNode*(node: Node, level = 0, single: static bool = false): string =
     template indentNode(): untyped =
         result &= "     ".repeat(level)
 
@@ -941,10 +1062,6 @@ proc dumpNode*(node: Node, level = 0, single: static bool = false, showNewlines:
             result &= "ROOT: \n"
             for child in node.children:
                 result &= dumpNode(child, level+1)
-        of NewlineNode:
-            when showNewlines:
-                indentNode()
-                result &= "NEWLINE: " & $(node.line) & "\n"
         of TerminalNode:
             indentNode()
             result &= "Constant: " & $(node.value)
@@ -978,17 +1095,17 @@ proc dumpNode*(node: Node, level = 0, single: static bool = false, showNewlines:
 # Main
 #=======================================
 
-proc generateAst*(parsed: Value, asDictionary=false, asFunction=false, reuseArities: static bool=false): (Node, bool) =
+proc generateAst*(parsed: Value, asDictionary=false, asFunction=false, reuseArities: static bool=false, params: seq[string] = @[]): (Node, bool) =
     var res = newRootNode()
 
     PipeParent = nil
     CanStore = true
 
     when not reuseArities:
-        TmpArities = collect:
-            for k,v in Syms.pairs:
-                if v.kind == Function:
-                    {k: v.arity}
+        FunctionParams = params
+        TmpArities.clear()
+
+    NodeLine = 0
 
     discard res.processBlock(parsed, asDictionary=asDictionary, asFunction=asFunction)
     return (res, CanStore)

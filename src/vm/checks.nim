@@ -23,29 +23,53 @@ import vm/values/[value, printable]
 # Helpers
 #=======================================
 
+proc markArgument*(names: openArray[string], pos: int): string =
+    ## the function's arguments, with
+    ## the one at given position marked
+    result = names[0..pos].join(" ") & fg(redColor) & " \u25c4" & resetColor()
+    if pos < names.high:
+        result &= " " & names[pos+1..^1].join(" ")
+
+proc stringified(kinds: set[ValueKind], separator: string): string =
+    for kind in kinds:
+        if result != "": result &= separator
+        result &= stringify(kind)
+
 proc showWrongArgumentTypeError*(name: string, pos: int, params: openArray[Value], expected: openArray[(string, set[ValueKind])]) =
     ## show relevant error message in case ``require`` 
     ## fails to validate the arguments passed to the 
     ## function
-    var expectedValues = toSeq((expected[pos][1]).items)
-    let acceptedStr = expectedValues.map(proc(x:ValueKind):string = stringify(x)).join(", ")
-    let actualStr = expected.map(proc(aa:(string,set[ValueKind])):string = aa[0]).join(" ") &
-        fg(redColor) & " \u25c4" & resetColor()
+    let acceptedStr = expected[pos][1].stringified(", ")
+    let names = expected.map(proc(aa:(string,set[ValueKind])):string = aa[0])
 
-    Error_WrongArgumentType(name, actualStr, Dumper(params[^1]), $(pos+1), acceptedStr)
+    Error_WrongArgumentType(name, markArgument(names, pos), Dumper(params[^1]), $(pos+1), acceptedStr)
+
+proc showIntegerTooLargeError*(name: string, v: Value) {.noinline.} =
+    ## a big :integer, where a normal one is needed
+    Error_IntegerOperationOverflow(name, @[Dumper(v)])
+
+template requireNormalInteger*(v: Value) =
+    ## a big :integer, where a normal one is needed: an error
+    ## (`v` has to be an :integer already)
+    if unlikely(v.iKind == BigInteger):
+        showIntegerTooLargeError(currentBuiltinName, v)
+
+proc showWrongInPlaceTypeError*(name: string, actual: Value, expected: openArray[(string, set[ValueKind])]) {.noinline.} =
+    ## same, for the value of an in-place target (`'x`);
+    ## kept out of line, so as not to weigh on the builtins
+    showWrongArgumentTypeError(name, 0, [actual], expected)
 
 proc showWrongAttributeTypeError*(fName: string, aName: string, actual:Value, expected: set[ValueKind]): bool =
     ## show relevant error message in case an attribute
     ## fails to validate its argument
-    var expectedValues = toSeq(expected.items)
-    let acceptedStr = expectedValues.map(proc(x:ValueKind):string = stringify(x)).join(" ")
+    let acceptedStr = expected.stringified(" ")
     Error_WrongAttributeType(fName, aName & ":" & fg(redColor) & " \u25c4" & resetColor(), Dumper(actual), acceptedStr)
 
 proc showWrongValueTypeError*(fName: string, actual: Value, pre: string, expected: set[ValueKind] | string) =
     let actualStr = pre & "[" & valueKind(actual) & "...]"
     let acceptedStr = 
         when expected is set[ValueKind]:
-            (toSeq(expected.items)).map(proc(x:ValueKind):string = stringify(x)).join(" ")
+            expected.stringified(" ")
         else:
             expected
 
@@ -55,14 +79,17 @@ proc showWrongValueAttrTypeError*(fName: string, attr: string, actual: Value, ex
     let actualStr = "[" & valueKind(actual) & "...]"
     let acceptedStr = 
         when expected is set[ValueKind]:
-            (toSeq(expected.items)).map(proc(x:ValueKind):string = stringify(x)).join(" ")
+            expected.stringified(" ")
         else:
             expected
 
     Error_IncompatibleBlockValueAttribute(fName, "." & attr, actualStr, acceptedStr)
 
-proc showUnsupportedMiniFeatureError*(fName: string) =
-    Error_UnsupportedFeature(fName, "MINI builds")
+proc showUnsupportedFeatureError*(fName: string, feature = "ui") =
+    when defined(WEB):
+        Error_UnsupportedFeature(fName, "Web builds")
+    else:
+        Error_MissingFeature(fName, feature)
 
 #=======================================
 # Methods
@@ -75,9 +102,16 @@ template require*(name: string, spec: untyped): untyped =
         const currentBuiltinName {.inject.} = name
 
         if unlikely(SP<(static spec.len)):
-            Error_NotEnoughArguments(currentBuiltinName, spec.len)
+            Error_NotEnoughArguments(currentBuiltinName, SP, spec.len)
 
     when (static spec.len)>=1 and spec!=NoArgs:
+        # what an in-place target (`'x`) may hold: the
+        # first argument's types, minus Literal & PathLiteral
+        const inPlaceSpec {.inject, used.} = block:
+            var s = spec
+            s[0][1] = s[0][1] - {Literal, PathLiteral}
+            s
+
         let x {.inject.} = stack.pop()
         let xKind {.inject, used.} = x.kind
         when not (ANY in static spec[0][1]):
@@ -126,6 +160,13 @@ template requireValue*(v: Value, expected: set[ValueKind], position: int = 1, me
 template requireValueBlock*(v: Value, expected: set[ValueKind], position: int = 1, message: set[ValueKind] | string = {}) = 
     for item in v.a:
         requireValue(item, expected, position, message)
+
+template requireParamTypes*(v: Value) =
+    ## Every block in a list of parameters must be a type
+    ## specification: `[:T]` or `[N :T]` (e.g. `[3 :integer]`)
+    for item in v.a:
+        if item.kind == Block and not isTypeSpec(item):
+            Error_InvalidTypeSpecification($(item))
 
 template requireAttrValue*(attr: string, v: Value, expected: set[ValueKind], message: set[ValueKind] | string = {}) =
     when not defined(BUNDLE):

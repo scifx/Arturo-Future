@@ -1,5 +1,18 @@
 
+>> array - .of: with negative dimensions
+[+] passed!
+
+>> contains? - :string with non-:string values
+[+] passed!
+[+] passed!
+
 >> couple
+[+] passed!
+
+>> decouple - elements that are not pairs
+[+] passed!
+
+>> dictionary - .raw with an odd number of elements
 [+] passed!
 
 >> drop - :string < :string :string
@@ -180,6 +193,10 @@
 [+] passed!
 [+] passed!
 
+>> in? - :string with non-:string values
+[+] passed!
+[+] passed!
+
 >> index - :string
 [+] passed!
 [+] passed!
@@ -197,6 +214,10 @@
 [+] passed!
 [+] passed!
 
+>> index - :string with non-:string values
+[+] passed!
+[+] passed!
+
 >> insert - :string
 [+] passed!
 [+] passed!
@@ -206,6 +227,11 @@
 [+] passed!
 
 >> insert - :string (pathLiteral)
+[+] passed!
+
+>> insert - out of bounds
+[+] passed!
+[+] passed!
 [+] passed!
 
 >> get - :dictionary
@@ -237,6 +263,7 @@
 [+] passed!
 
 >> last - .n
+[+] passed!
 [+] passed!
 [+] passed!
 [+] passed!
@@ -319,6 +346,14 @@
 [+] passed!
 
 >> pop - :string .n
+[+] passed!
+[+] passed!
+
+>> pop - :string with non-ASCII characters
+[+] passed!
+[+] passed!
+
+>> pop - more than there is
 [+] passed!
 [+] passed!
 
@@ -428,6 +463,11 @@
 >> remove - :block (pathLiteral)
 [+] passed!
 
+>> remove - :string with .index or non-:string values
+[+] passed!
+[+] passed!
+[+] passed!
+
 >> repeat
 [+] passed!
 [+] passed!
@@ -439,6 +479,9 @@
 [+] passed!
 
 >> repeat (pathLiteral)
+[+] passed!
+
+>> repeat - negative number of times
 [+] passed!
 
 >> reverse
@@ -472,6 +515,9 @@
 [+] passed!
 
 >> set - :string
+[+] passed!
+[+] passed!
+[+] passed!
 [+] passed!
 [+] passed!
 [+] passed!
@@ -603,6 +649,10 @@
 >> split - + .every (pathLiteral)
 [+] passed!
 
+>> split - .every with 0 or negative
+[+] passed!
+[+] passed!
+
 >> split - .words
 [+] passed!
 [+] passed!
@@ -659,6 +709,10 @@
 [+] passed!
 
 >> split - .path (pathLiteral)
+
+>> split - .at: out of bounds
+[+] passed!
+[+] passed!
 
 >> squeeze
 [+] passed!
@@ -739,6 +793,7 @@
 [+] passed!
 [+] passed!
 [+] passed!
+[+] passed!
 
 >> unique - literal
 [+] passed!
@@ -771,4 +826,20 @@
 [+] passed!
 [+] passed!
 [+] passed!
+[+] passed!
+
+>> non-ASCII :string
+[+] passed!
+[+] passed!
+[+] passed!
+[+] passed!
+[+] passed!
+[+] passed!
+[+] passed!
+[name:a p:1] [name:c p:2] [name:b p:2] 
+[name:c p:2] [name:b p:2] [name:a p:1] 
+2 0 1 
+2 3 1 
+
+>> values that contain themselves
 [+] passed!

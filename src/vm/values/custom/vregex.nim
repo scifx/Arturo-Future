@@ -12,20 +12,9 @@
 # Compilation & Linking
 #=======================================
 
-when defined(linux):
-    when defined(arm64):
-        {.passL: "-Bstatic -Lsrc/deps/pcre/linux/arm64 -lpcre -Bdynamic".}
-    else:   
-        {.passL: "-Bstatic -Lsrc/deps/pcre/linux/amd64 -lpcre -Bdynamic".}
-elif defined(freebsd):
-    {.passL: "-Bstatic -Lsrc/deps/pcre/freebsd/amd64 -lpcre -Bdynamic".}
-elif defined(macosx):
-    when defined(arm64):
-        {.passL: "src/deps/pcre/macos/arm64/libpcre.a".}
-    else:
-        {.passL: "src/deps/pcre/macos/amd64/libpcre.a".}
-elif defined(windows): 
-    {.passL: "-Bstatic -Lsrc/deps/pcre/windows/amd64 -lpcre -Bdynamic".}
+when not defined(WEB):
+    # the vendored PCRE (see extras/pcre)
+    import extras/libpcre
 
 #=======================================
 # Libraries
@@ -34,9 +23,10 @@ elif defined(windows):
 import hashes, strutils, tables
 
 when defined(WEB):
-    import jsre, sequtils, sugar
+    import jsffi, jsre, options, sequtils, sugar
+    export options
 else:
-    import nre except toSeq
+    import extras/nre except toSeq
 
 #=======================================
 # Types
@@ -53,7 +43,9 @@ proc escapeForRegex*(s: string): string =
     result = ""
     for c in items(s):
         case c:
-            of 'a'..'z', 'A'..'Z', '0'..'9', '_':
+            # (non-ASCII characters consist of several bytes: they don't
+            # need escaping, and each byte isn't a character of its own)
+            of 'a'..'z', 'A'..'Z', '0'..'9', '_', '\x80'..'\xFF':
                 result.add(c)
             else:
                 result.add("\\x")
@@ -65,19 +57,9 @@ proc escapeForRegex*(s: string): string =
 
 proc `$`*(rx: VRegex): string =
     when defined(WEB):
-        $(rx)
+        $(rx.source)
     else:
         rx.pattern
-
-# TODO(VM/values/custom/vregex) show error if RegEx creation fails
-#  right now, if there is an error in the regex, the program
-#  just crashes
-#
-#  For example:
-#   ```
-#   to :regex "\w: (?\d+), \w: (?\d+)"
-#   ```
-#  labels: values, :regex, error handling
 
 proc newRegexObj*(pattern: string, flags: string = ""): VRegex =
     when defined(WEB):
@@ -114,11 +96,14 @@ proc contains*(str: string, rx: VRegex): bool =
         nre.contains(str, rx)
 
 proc contains*(str: string, rx: VRegex, at: int): bool =
-    let robj = newRegexObj(".{" & $(at) & "}" & $(rx))
     when defined(WEB):
+        if at notin 0..str.len: return false
+        # (JS counts UTF-16 code units, not bytes)
+        let skipped = cstring(str[0..<at]).len
+        let robj = newRegExp(cstring("[\\s\\S]{" & $(skipped) & "}(?:" & $(rx) & ")"), rx.flags)
         cstring(str).contains(robj)
     else:
-        nre.contains(str, robj)
+        at in 0..str.len and nre.contains(str, rx, start=at)
 
 proc startsWith*(str: string, rx: VRegex): bool =
     when defined(WEB):
@@ -142,7 +127,7 @@ proc endsWith*(str: string, rx: VRegex): bool =
 
 proc replaceAll*(str: string, rx: VRegex, with: string): string =
     when defined(WEB):
-        $(replace(cstring(str), rx, cstring(with)))
+        $(replace(cstring(str), newRegExp(rx.source, cstring($(rx.flags) & "g")), cstring(with)))
     else:
         nre.replace(str, rx, with)
 
@@ -168,6 +153,63 @@ proc matchAllGroups*(str: string, rx: VRegex): Table[string,string] =
         let matches = nre.match(str, rx)
         if not matches.isNone:
             result = matches.get.captures.toTable
+
+when defined(WEB):
+    # a (very) minimal equivalent of nre's `findIter`
+    # & `RegexMatch`, on top of JS' `matchAll` - so that
+    # `match` & `match?` work the same in Web builds
+
+    type
+        WebCaptures* = object
+            list: seq[Option[string]]
+            named*: seq[(string, string)]
+
+        WebCaptureBounds* = object
+            list: seq[Option[HSlice[int, int]]]
+
+        WebRegexMatch* = object
+            match*: string
+            matchBounds*: HSlice[int, int]
+            captures*: WebCaptures
+            captureBounds*: WebCaptureBounds
+
+    iterator items*(c: WebCaptures): Option[string] =
+        for x in c.list: yield x
+
+    iterator items*(c: WebCaptureBounds): Option[HSlice[int, int]] =
+        for x in c.list: yield x
+
+    proc jsMatchAll(s: cstring, source: cstring, flags: cstring): JsObject {.importjs: "Array.from(#.matchAll(new RegExp(#, # + 'gd')))".}
+    proc jsSubstring(s: cstring, a, b: int): cstring {.importjs: "#.substring(#, #)".}
+    proc jsLen(o: JsObject): int {.importjs: "#.length".}
+    proc jsKeys(o: JsObject): seq[cstring] {.importjs: "Object.keys(#)".}
+
+    iterator findIter*(str: string, rx: VRegex, start = 0, endpos = int.high): WebRegexMatch =
+        let sub = if start > 0 or endpos < str.len - 1: str[start .. min(endpos, str.len - 1)] else: str
+        let js = cstring(sub)
+        # JS indices are in UTF-16 code units: we need bytes
+        proc toByte(i: int): int = start + len($(js.jsSubstring(0, i)))
+
+        let found = jsMatchAll(js, rx.source, rx.flags)
+        for i in 0 ..< found.jsLen:
+            let m = found[i]
+            let ind = m["indices"]
+            var res = WebRegexMatch(
+                match: $(m[0].to(cstring)),
+                matchBounds: toByte(ind[0][0].to(int)) .. toByte(ind[0][1].to(int)) - 1
+            )
+            for g in 1 ..< m.jsLen:
+                if m[g].isUndefined:
+                    res.captures.list.add(none(string))
+                    res.captureBounds.list.add(none(HSlice[int, int]))
+                else:
+                    res.captures.list.add(some($(m[g].to(cstring))))
+                    res.captureBounds.list.add(some(toByte(ind[g][0].to(int)) .. toByte(ind[g][1].to(int)) - 1))
+            if not m["groups"].isUndefined:
+                for k in m["groups"].jsKeys:
+                    if not m["groups"][k].isUndefined:
+                        res.captures.named.add(($(k), $(m["groups"][k].to(cstring))))
+            yield res
 
 proc hash*(rx: VRegex): Hash =
     when defined(WEB):

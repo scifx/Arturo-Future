@@ -1,11 +1,12 @@
-══╡ Syntax Error ╞════════════════════════════════════════════════════════════════════════════════════════ <script> ══
+
+══╡ Syntax Error ╞══════════════════════════════════════════════════ <script> ══
 
   Unable to parse input code
 
-  Issue found when trying to parse:
+  Cannot parse:
       String
   
-  Quoted string contains:
+  Unexpected:
       newline (`\n`)
 
   ┃ File: tests/errors/syntax.NewlineInQuotedString.art
@@ -17,5 +18,6 @@
   ┃    5 ║  
   ┃    6 ║  "
 
-  Hint: For multiline strings, you could use either: curly blocks `{..}` or triple `-`
-        templates
+  Hint: For multiline strings, you could use either: curly
+        blocks `{..}` or triple `-` templates
+

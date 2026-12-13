@@ -18,6 +18,19 @@ do [
 
 ]
 
+topic "databaseError, networkError & parseError"
+do [
+
+    ensure -> :errorKind = type databaseError
+    ensure -> "Database Error" = databaseError\label
+    ensure -> :errorKind = type networkError
+    ensure -> "Network Error" = networkError\label
+    ensure -> :errorKind = type parseError
+    ensure -> "Parse Error" = parseError\label
+    passed
+
+]
+
 topic "throws? (& throw)"
 do [
 
@@ -90,6 +103,129 @@ do [
 
         ensure -> :null = type err
         ensure -> null = err
+        passed
+
+    ]
+
+    topic "throw: errors we've caught"
+    do [
+
+        customErr: to :errorKind "Custom"
+        otherErr: to :errorKind "Other"
+        err: try -> throw.as: customErr "Some error"
+
+        again: try -> throw err
+        ensure -> customErr = again\kind
+        ensure -> "Some error" = again\message
+        passed
+
+        again: try -> throw try -> 1 / 0
+        ensure -> arithmeticError = again\kind
+        passed
+
+        ; same error, only of another kind
+        again: try -> throw.as: otherErr err
+        ensure -> otherErr = again\kind
+        ensure -> "Some error" = again\message
+        ensure -> customErr = err\kind
+        passed
+
+    ]
+
+    topic "try/throws?: control flow"
+    do [
+
+        f: function [][ try [ return 1 ] 2 ]
+        g: function [][ not? throws? [ return 42 ] ]
+
+        ensure -> 1 = f
+        ensure -> 42 = g
+        passed
+
+        collected: []
+        loop 1..5 'i [ try [ if i = 3 -> break ] 'collected ++ i ]
+        ensure -> [1 2] = collected
+
+        collected: []
+        loop 1..4 'i [ try [ if i = 2 -> continue ] 'collected ++ i ]
+        ensure -> [1 3 4] = collected
+        passed
+
+    ]
+
+    topic "try/throws?: nothing's left behind"
+    do [
+
+        ; whatever an interrupted expression 
+        ; had already pushed, shouldn't stay there
+        f: function [x][x 1 2 3 x / 0]
+
+        before: size stack
+        loop 1..1000 'i [ err: try [f i] ]
+        after: size stack
+        ensure -> before = after
+
+        loop 1..1000 'i [ err: throws? [f i] ]
+        after: size stack
+        ensure -> before = after
+        passed
+
+        ; ...and the same goes for one that went fine
+        ensure -> @["x" null "y"] = @["x" try -> 1 + 1 "y"]
+        ensure -> @["x" false "y"] = @["x" throws? [10 20 1 + 1] "y"]
+        loop 1..1000 'i [ err: try [i i + 1] ]
+        loop 1..1000 'i [ err: throws? [i i + 1] ]
+        after: size stack
+        ensure -> before = after
+        passed
+
+        ; way more than the stack could ever hold
+        loop 1..300000 'i [ err: try [i] ]
+        caught: 0
+        loop 1..100000 'i [ if throws? [f i] -> caught: caught + 1 ]
+        ensure -> 100000 = caught
+        passed
+
+        ; a stack that's full is just an error, too
+        err: try [loop 1..300000 'i -> 1]
+        after: size stack
+        ensure -> vmError = err\kind
+        ensure -> before = after
+        passed
+
+    ]
+
+    topic "memoized functions: failing calls aren't remembered"
+    do [
+
+        f: function [x].memoize [
+            if x = 0 -> throw "boom"
+            x * 10
+        ]
+
+        ensure -> error? try [r: f 0]
+        ensure -> error? try [r: f 0]
+
+        ; (with other values already on the stack)
+        ensure -> error? last @[1 2 3 try [r: f 0]]
+        ensure -> error? last @[1 2 3 try [r: f 0]]
+
+        ensure -> 10 = f 1
+        ensure -> 10 = f 1
+        passed
+
+    ]
+
+    topic "memoized functions: calls that return nothing"
+    do [
+
+        g: function [x].memoize [ y: x + 1 ]
+
+        before: size stack
+        g 1
+        g 1
+        after: size stack
+        ensure -> before = after
         passed
 
     ]

@@ -54,7 +54,7 @@ loop 1..19 [x]->
 
 I like writing Arturo the way I use a calculator: few keystrokes, little to remember, problems get solved. Using it for real work also hits walls — Chinese identifiers silently dropped by the parser, CJK input corrupted in the REPL, large files that must be loaded whole, `execute` / `request` that only return after everything is finished, loops that blow memory on big data.
 
-**Arturo-Future** is a radical attempt at those walls. It is currently based on upstream `0.10.x` (this repo reports `0.10.1-dev`). Default behaviour stays as byte-compatible with upstream as possible; new capabilities are opt-in attributes such as `.stream` and `.iterator`.
+**Arturo-Future** is a radical attempt at those walls. It is currently based on upstream `0.11.x` (this repo reports `0.11.1-dev`). Default behaviour stays as byte-compatible with upstream as possible; new capabilities are opt-in attributes such as `.stream` and `.iterator`.
 
 ---
 

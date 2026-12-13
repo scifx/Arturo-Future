@@ -21,7 +21,7 @@
 
 import vm/lib
 
-when defined(GMP):
+when not defined(WEB):
     import helpers/bignums as BignumsHelper
 
 #=======================================
@@ -40,7 +40,7 @@ proc defineModule*(moduleName: string) =
         rule        = InfixPrecedence,
         description = "add given values and return result",
         args        = {
-            "valueA": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Literal,PathLiteral},
+            "valueA": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Literal,PathLiteral,Pointer},
             "valueB": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object}
         },
         attrs       = NoAttrs,
@@ -65,7 +65,7 @@ proc defineModule*(moduleName: string) =
         rule        = PrefixPrecedence,
         description = "decrease given value by 1",
         args        = {
-            "value" : {Integer,Floating,Complex,Rational,Quantity,Object,Literal,PathLiteral}
+            "value" : {Integer,Floating,Complex,Rational,Quantity,Object,Literal,PathLiteral,Pointer}
         },
         attrs       = NoAttrs,
         returns     = {Integer,Floating,Complex,Rational,Quantity,Object,Nothing},
@@ -149,7 +149,7 @@ proc defineModule*(moduleName: string) =
         rule        = PrefixPrecedence,
         description = "increase given value by 1",
         args        = {
-            "value" : {Integer,Floating,Complex,Rational,Quantity,Object,Literal,PathLiteral}
+            "value" : {Integer,Floating,Complex,Rational,Quantity,Object,Literal,PathLiteral,Pointer}
         },
         attrs       = NoAttrs,
         returns     = {Integer,Floating,Complex,Rational,Quantity,Object,Nothing},
@@ -250,8 +250,8 @@ proc defineModule*(moduleName: string) =
         rule        = InfixPrecedence,
         description = "subtract given values and return result",
         args        = {
-            "valueA": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Literal,PathLiteral},
-            "valueB": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object}
+            "valueA": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Literal,PathLiteral,Pointer},
+            "valueB": {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Pointer}
         },
         attrs       = NoAttrs,
         returns     = {Integer,Floating,Complex,Rational,Color,Quantity,Date,Object,Nothing},

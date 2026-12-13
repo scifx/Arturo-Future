@@ -1,5 +1,5 @@
 ; TODO(Tests\scopes) verify & update related unit tests
-;  tests need to be verified + add more for `with` and `.import` (if it stays in)
+;  tests need to be verified + add more for `with`
 ;  labels: easy, unit-test
 
 ; NORMAL FUNCTION CALL
@@ -168,3 +168,602 @@ switch set? 'm [
 ][
 	print "m: not set -> CORRECT"
 ]
+
+; SYMBOLS REFERENCED BY A LITERAL IN A VARIABLE
+; the same variable may point to different symbols over time
+
+foo: 1
+bar: 10
+loop ['foo 'bar 'foo] 'name [
+    inc name
+]
+print ["foo:" foo "bar:" bar]
+
+target: 'foo
+inc target
+target: 'bar
+inc target
+print ["foo:" foo "bar:" bar]
+
+; SHADOWING A BUILT-IN
+; the built-in is back, once we're out of the function
+
+g: function [size][
+    size + 1
+]
+print ["g:" g 3]
+print ["size:" size [1 2 3]]
+
+; SAME NAME, AT EVERY LEVEL
+; each level gets its value back
+
+v: "global"
+h: function [v][
+    k: function [v][
+        loop 1..2 'v []
+        v
+    ]
+    r: k v ++ "+"
+    @[v r]
+]
+print ["h:" h "arg"]
+print ["v after:" v]
+print ["r set?" set? 'r]
+
+; INLINE FUNCTION
+; its parameters don't leak, nor overwrite the outer ones
+
+n: 5
+dbl: function [n].inline [ n * 2 ]
+print ["dbl:" dbl 10]
+print ["n after:" n]
+
+; DYNAMICALLY-NAMED SYMBOLS
+
+loop 1..3 'i [ let ~"dyn|i|" i * i ]
+print ["dyn:" dyn1 dyn2 dyn3]
+print ["var:" var "dyn2"]
+unset 'dyn2
+print ["dyn2 set?" set? 'dyn2]
+
+; FUNCTIONS WITH DESTRUCTURING ONLY
+; their variables don't leak (nor get overwritten in recursive calls)
+
+dstr: function [n][
+    if n = 0 -> return 0
+    [da, db]: @[n, n]
+    dstr n-1
+    return da
+]
+dstrRes: dstr 3
+print ["dstr:" dstrRes]
+print ["da set?" set? 'da]
+
+; MODULES
+; their code doesn't see its callers' variables
+; (but blocks passed by a caller still do)
+
+separator: "-"
+
+text: module [
+    banner: method.public [title :string][
+        line: repeat separator size title
+        ~"|line| |title| |line|"
+    ]
+    each: method.public [items :block action :block][
+        loop items 'item action
+    ]
+]!
+export text!
+
+report: function [separator][ print banner "Totals" ]
+shadowing: function [size repeat][ print text\banner "Builtins" ]
+scored: function [][
+    score: 10
+    each [1 2] [ print ["item:" item "score:" score] ]
+]
+
+report "="
+report 42
+shadowing 1 2
+scored
+
+; (a module's own loop variables are its own -
+; even when its caller has a local of the same name)
+pairing: module [
+    pairs: method.public [d][
+        loop d [key value] [ print [key "=" value] ]
+    ]
+    nested: method.public [d][
+        value: "outer"
+        \pairs d
+        print value
+    ]
+]!
+
+listing: function [value][
+    x: 1
+    pairing\pairs #[a: 1]
+    print value
+]
+listing 99
+pairing\nested #[b: 2]
+
+; (...and doesn't see its caller's loop variables either)
+loop ["="] 'separator [ print text\banner "Looping" ]
+looping: function [][
+    x: 1
+    loop ["="] 'separator [ print text\banner "Looping" ]
+]
+looping
+
+; CUSTOM TYPES
+; their methods don't see their callers' variables either
+; (but blocks passed by a caller still do)
+
+define :ruler [
+    init: method [title :string][ \title: title ]
+    render: method [][
+        line: repeat separator size \title
+        ~"|line| |\title| |line|"
+    ]
+    each: method [items :block action :block][
+        loop items 'item action
+    ]
+    string: method [][ \render ]
+]
+
+ruled: to :ruler ["Ruled"]!
+
+rendering: function [separator][ print ruled\render ]
+overriding: function [size repeat][ print ruled\render ]
+counting: function [][
+    score: 20
+    ruled\each [1 2] [ print ["item:" item "score:" score] ]
+]
+stringifying: function [separator][ print ruled ]
+
+rendering "="
+rendering 42
+overriding 1 2
+counting
+stringifying "~"
+loop ["="] 'separator [ print ruled\render ]
+
+; (...nor does the code in their strings & arrow blocks)
+define :tag [
+    init: method [name :string][ \name: name ]
+    templated: method [][ ~"<|\name|>|separator|" ]
+    evaluated: method [][ do "separator" ]
+    arrowed: method [][ join map [1 2] 'x -> separator ]
+    both: method [][ ~"|join map [1 2] 'x -> separator|" ]
+]
+
+tagged: to :tag ["b"]!
+
+tagging: function [separator][
+    print [tagged\templated tagged\evaluated tagged\arrowed tagged\both]
+    print ~"|separator|"
+]
+
+tagging "!"
+; EXPORTS & EXISTING SYMBOLS
+; `export` never overwrites an existing symbol: it throws
+; an error (and sets nothing) - unless we give it new names
+; to use (`.as`), or tell it to overwrite them (`.force`)
+
+calc: module [
+    size: method.public [x][ 42 ]
+    double: method.public [x][ 2 * x ]
+]
+
+print ["export (size is a builtin):" throws? [ export calc ]]
+print ["nothing exported:" set? 'double]
+
+export.as: #[calcSize: 'size] calc!
+print [calcSize 1 double 3 size [1 2 3]]
+
+print ["export (renamed, but double exists):" throws? [ export.as: #[other: 'size] calc ]]
+print ["other set?" set? 'other]
+
+export #[alpha: 1 beta: 2]
+print [alpha beta]
+print ["export (beta exists):" throws? [ export #[gamma: 3 beta: 4] ]]
+print ["beta:" beta]
+
+export.force #[gamma: 3 beta: 4]
+print [beta gamma]
+
+; `method.inline`: no scope of its own, so what a block
+; passed to it sets, stays set - while the method itself
+; still sees only its own (not its callers') symbols
+runner: module [
+    own: "runner's own"
+    run: method.public [b][ do b ]
+    runInline: method.public.inline [b][ do b ]
+    peek: method.public.inline [][ \own ]
+    mineOf: method.public.inline [][ onlyMine ]
+]!
+
+count: 0
+runner\run [ count: count + 1 ]
+print ["normal:" count]
+runner\runInline [ count: count + 1 ]
+print ["inline:" count]
+print runner\peek
+
+withLocal: function [][
+    onlyMine: 1
+    print ["caller's local seen?" not? throws? [ runner\mineOf ]]
+    runner\runInline [ onlyMine: onlyMine + 10 ]
+    onlyMine
+]
+print ["in a function:" withLocal]
+print ["local left behind?" set? 'onlyMine]
+
+define :times [
+    init: constructor [n]
+    each: method.inline [passedBlock][ loop 1..this\n 'i [ do passedBlock ] ]
+]
+total: 0
+tt: to :times [3]!
+tt\each [ total: total + 1 ]
+print ["custom type:" total]
+print ["param left behind?" set? 'passedBlock]
+
+; `using.flat` a module: its public methods can be called
+; by their name alone - next to builtins, and still with `\`
+html: module [
+    div: method.public [b][ ~"<div>|join do b|</div>" ]
+    p: method.public [t][ ~"<p>|t|</p>" ]
+    tag: method [t][ "private" ]
+    render: method.public [body][ using.flat this body ]
+]!
+
+title: "Hello"
+print using.flat html [ div [ @[p upper title  p join ["a" "b"]  \p "with a backslash"] ] ]
+print html\render [ div [ @[p title] ] ]
+print ["private one:" throws? [ using.flat html [ tag "x" ] ]]
+
+; ...and nothing stays behind
+print div 7 2
+p: "caller's p"
+print using.flat html [ p "y" ]
+print p
+
+; without `.flat`, just `\`: `div` is still the builtin
+print using html [ @[\div [ @[\p "x"] ] div 7 2] ]
+
+; ...even if the block throws
+print throws? [ using.flat html [ throw "oops" ] ]
+print throws? [ do "div 7 2" ]
+print throws? [ using #[a: 1] [ throw "oops" ] ]
+print set? 'this
+
+; functions created inside a method can see its variables - and `this`
+define :counter [
+    init: method [step][ this\step: step ]
+    all: method [upTo, offset][
+        next: function [x][
+            value: offset + x * this\step
+            value
+        ]
+        map 1..upTo 'x -> next x
+    ]
+    adder: method [n][
+        plus: function [x][
+            res: x + n
+            res
+        ]
+        twice: function [x][
+            y: plus x
+            plus y
+        ]
+        twice 1
+    ]
+]
+counter: to :counter [10]!
+print counter\all 3 5
+print counter\adder 100
+
+; ...and that's what makes `super` work, at any level
+define :lvlA [ init: method [x][ this\x: x ] ]
+define :lvlB is :lvlA [ init: method [x y][ super x  this\y: y ] ]
+define :lvlC is :lvlB [ init: method [x y z][ super x y  this\z: z ] ]
+print to :lvlC [1 2 3]
+
+; a trailing `!` in a dictionary, a module or a type:
+; whatever follows it still goes in there
+trailing: #[
+    one: 1
+    double: function [x][ x * 2 ]!
+    two: 2
+    inner: #[ three: function [][ 3 ]! four: 4 ]
+    five: 5
+]
+print [keys trailing keys trailing\inner]
+print map ["two" "four" "five"] 'name -> set? name
+
+trailingModule: module [
+    first: method.public [x][ x + 1 ]!
+    second: method.public [x][ \first x * 2 ]
+]!
+print trailingModule\second 5
+
+define :trailing [
+    init: constructor [name]!
+    shout: method [][ upper \name ]
+]
+say: to :trailing ["bob"]!
+print say\shout
+
+; `do.scoped`: nothing that's set in there gets out
+kept: 1
+given: do.scoped [
+    kept: 41
+    onlyInside: true
+    helper: function [x][ x + kept ]
+    helper 1
+]
+print [given kept set? 'onlyInside set? 'helper]
+
+; ...one inside the other, or in case of an error
+do.scoped [
+    kept: 2
+    do.scoped [ kept: 3 ]
+    print kept
+    print error? try [ do.scoped [ kept: 4  throw "ouch" ] ]
+    print kept
+]
+print kept
+
+; every time, from scratch
+do.times: 3 .scoped [ kept: kept + 1  prints [kept ""] ]
+print kept
+
+; (what is changed in-place, is changed)
+changed: #[a: 1]
+do.scoped [ changed\a: 2 ]
+print changed
+
+; `return`, `break` & `continue` are about what's around it
+firstEven: function [items][
+    found: "none"
+    loop items 'item [
+        do.scoped [
+            found: item
+            if even? item -> return ~"|item|!"
+        ]
+    ]
+    found
+]
+print [firstEven [1 3 4 5] firstEven [1 3]]
+loop 1..5 'i [
+    do.scoped [
+        if i = 2 -> continue
+        if i = 4 -> break
+        kept: i
+    ]
+    prints [i kept ""]
+]
+print kept
+
+; in a method: with its variables & `this`
+define :counter [
+    init: method [][ \total: 0 ]
+    add: method [n][
+        double: n * 2
+        do.scoped [
+            double: double + 1
+            \total: \total + double
+        ]
+        @[double \total]
+    ]
+]
+cnt: to :counter []!
+print cnt\add 5
+print do.scoped "kept: 10 kept + 1"
+print kept
+
+; `.scoped`: the same, for iterators - for every single item
+sum: 0
+loop.scoped 1..4 'i [
+    sum: sum + i
+    half: i / 2
+    if i = 2 -> continue
+    if i = 4 -> break
+    prints [sum ""]
+]
+print [sum set? 'half]
+loop.scoped.with:'idx ["a" "b"] [item][ sum: idx  prints [sum item ""] ]
+print sum
+loop.scoped #[a: 1 b: 2] [k v][ sum: v  prints [k sum ""] ]
+print sum
+
+print [
+    map.scoped 1..3 'n [ sum: n * 10  sum + 1 ]
+    select.scoped 1..6 'n [ sum: n % 2  sum = 0 ]
+    filter.scoped 1..6 'n [ sum: n % 2  sum = 0 ]
+    fold.scoped 1..4 [x y][ sum: x * y  sum + 1 ]
+    arrange.scoped [3 1 2] 'n [ sum: neg n  sum ]
+    every?.scoped 1..3 'n [ sum: n  sum > 0 ]
+    some?.scoped 1..3 'n [ sum: n  sum > 5 ]
+    enumerate.scoped 1..5 'n [ sum: n  odd? sum ]
+    maximum.scoped 1..5 'n [ sum: neg n  sum ]
+    sum
+]
+
+; ...one in the other
+loop.scoped 1..2 'i [
+    sum: i
+    loop.scoped 1..2 'j [ sum: sum + j ]
+    prints [sum ""]
+]
+print sum
+
+; ...returning, from in there
+firstBig: function [items][
+    loop.scoped items 'item [
+        sum: item
+        if sum > 2 -> return sum
+    ]
+    "none"
+]
+print [firstBig [1 2 3 4] firstBig [1 2] sum]
+
+; ...and calling methods
+counters: @[to :counter []! to :counter []!]
+loop.scoped counters 'one [ sum: one\add 1  prints [sum ""] ]
+print sum
+
+; types defined in a module are just for the module
+define :coin [value]
+wallet: module [
+    define :coin [value :integer currency :string]
+    define :rareCoin is :coin [year :integer]
+
+    coin: method.public [][ to :coin [1 "EUR"] ]
+    rareCoin: method.public [][ to :rareCoin [2 "GRD" 1912] ]
+    coin?: method.public [v][ is? :coin v ]
+    worth: method.public [c :coin][ c\value ]
+]!
+print [wallet\coin? wallet\coin  wallet\coin? wallet\rareCoin  wallet\worth wallet\rareCoin]
+print [is? :coin wallet\coin  wallet\coin? to :coin [1]!  is? :coin to :coin [1]!  defined? :rareCoin]
+print throws? [ wallet\worth to :coin [1] ]
+
+; ...each with its own
+purse: module [
+    define :coin [value]
+    coin: method.public [][ to :coin [3] ]
+    coin?: method.public [v][ is? :coin v ]
+]!
+print [purse\coin? purse\coin  purse\coin? wallet\coin  wallet\coin? purse\coin]
+
+; ...even if their code is exactly the same
+one: module [ define :p [x]  mk: method.public [][ to :p [1] ]  ok?: method.public [v][ is? :p v ] ]!  two: module [ define :p [x :integer]  mk: method.public [][ to :p [1] ]  ok?: method.public [v][ is? :p v ] ]!
+print [one\ok? one\mk  one\ok? two\mk  two\ok? one\mk  two\ok? two\mk]
+
+; ...or that of the one it's in
+bank: module [
+    define :account [owner]
+    vault: module [
+        define :key [code]
+        open: method.public [][ @[to :key [1]!  to :account ["us"]] ]
+        ok?: method.public [v][ @[is? :key v\0  is? :account v\1] ]
+    ]!
+    open: method.public [][ \vault\open ]
+    ok?: method.public [v][ \vault\ok? v ]
+    sees?: method.public [v][ @[is? :key v\0  is? :account v\1] ]
+]!
+print [bank\ok? bank\open  bank\sees? bank\open]
+
+; ...and the very same one, whenever the module is created again
+makeWallet: function [n][
+    module [
+        define :note [value]
+        note: method.public [][ to :note [5] ]
+        note?: method.public [v][ is? :note v ]
+    ]
+]
+first: (makeWallet 1)!
+second: (makeWallet 2)!
+print [first\note? first\note  first\note? second\note  second\note? first\note]
+
+; the params of a function win over any function with the same name - with an arrow block as well
+incr: function [size]-> size + 1
+total: function [first last]-> first + last
+twice: $[size]-> size * 2
+typed: function [size :integer].memoize -> size * 3
+nested: function [size]-> map [1 2] 'x -> x + size
+print [incr 2  total 1 5  twice 4  typed 4  nested 4]
+
+; ...or with a block given to an iterator
+print map [1 2] 'size -> size + 1
+print select [1 2 3] 'first -> first > 1
+print map [1 2 3 4] [first last]-> first + last
+[1 2 3] | map 'size -> size + 1 | print
+
+; ...while, outside of it, the function is still there
+print [size [1 2 3]  last [5 6 7]]
+shadow: function [incr]-> incr + 1
+print [shadow 5  incr 5]
+
+; `.import`: a function keeps the values it was given, when it was made
+; - even after the function that made it is gone (and whether its body
+; sets anything or not)
+adder: function [amount][ function.import:[amount] [x][ x + amount ] ]
+storer: function [amount][ function.import:[amount] [x][ y: x + amount
+    y ] ]
+add5: adder 5!
+add7: adder 7!
+store5: storer 5!
+print [add5 10  add7 10  store5 10  set? 'amount]
+
+; - as it was then, not as it is now
+step: 5
+next: function.import:[step] [x][ x + step ]!
+step: 100
+print [next 1  step]
+
+; - a param by the same name still wins
+same: function.import:[step] [step][ step * 2 ]!
+print same 3
+
+; - explicitly inline, from a module, or through `map`
+inlined: function.import:[step] [x].inline [ x + step ]!
+makers: module [ adder: method.public [n][ function.import:[n] [x][ x + n ] ] ]!
+add3: makers\adder 3!
+print [inlined 1  add3 10  map [1 2] => add5]
+
+; - functions too
+wrapped: function [fn][ function.import:[fn] [x][ 1 + call 'fn @[x] ] ]
+plusOne: wrapped $[x][x * 2]!
+print plusOne 5
+
+; METHODS: `.import` & `.export` - the same as for functions
+
+; - a method keeps the values it was given, when it was made
+salute: "hello"
+define :greeter [
+    say: method.import:[salute] [name][ ~"|salute|, |name|" ]
+    shout: method.inline.import:[salute] [name][ upper ~"|salute|, |name|" ]
+]
+greeter: to :greeter []!
+salute: "bye"
+print [greeter\say "Ada"  greeter\shout "Ada"  salute]
+
+; - a param by the same name still wins
+define :echoer [ echo: method.import:[salute] [salute][ salute ] ]
+echoer: to :echoer []!
+print echoer\echo "param"
+
+; - made by a function - magic methods too, and a dictionary
+; that all objects of the type share
+recordOf: function [kind fields][
+    tally: #[made: 0]
+    define kind #[
+        init: method.import:[fields tally] [values :block][
+            loop.with:'i fields 'field -> this\[field]: get values i
+            tally\made: tally\made + 1
+        ]
+        string: method.import:[fields] [][
+            join.with:" " map fields 'field -> ~"|field|=|get this field|"
+        ]
+        made: method.import:[tally] [][ tally\made ]
+    ]
+]
+recordOf :point2d [x y]
+first2d: to :point2d [[1 2]]!
+second2d: to :point2d [[3 4]]!
+print [first2d second2d second2d\made]
+
+; - `.export`: what it leaves set, after it's done
+define :tidier [
+    tidy: method.export:[tidied] [][
+        tidied: true
+        dropped: true
+    ]
+]
+tidier: to :tidier []!
+tidier\tidy
+print [tidied set? 'dropped]

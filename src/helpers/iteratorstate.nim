@@ -80,7 +80,7 @@ proc ensureIteratorPrototype*(): Prototype =
             newOrderedTable[string,Value](),
             VNULL
         )
-        setType(IteratorTypeName, iteratorPrototype)
+        setType(0, IteratorTypeName, iteratorPrototype)
 
     result = iteratorPrototype
 

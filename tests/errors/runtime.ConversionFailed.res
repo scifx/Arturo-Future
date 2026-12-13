@@ -1,14 +1,14 @@
 true
 false
 
-══╡ Conversion Error ╞════════════════════════════════════════════════════════════════════════════════════ <script> ══
+══╡ Conversion Error ╞══════════════════════════════════════════════ <script> ══
 
-  Problem when converting value to given type
+  Problem when converting value
 
-  Got value:
+  Cannot convert:
       boom :string
   
-  Failed while trying to convert to:
+  To:
       :logical
 
   ┃ File: tests/errors/runtime.ConversionFailed.art
@@ -18,5 +18,6 @@ false
   ┃    2 ║  print to :logical "false"
   ┃    3 ║► print to :logical "boom"
 
-  Hint: Make sure the passed string contains one of the supported values: `true`, `false`, or
-        `maybe`.
+  Hint: Make sure the passed string contains one of the
+        supported values: `true`, `false`, or `maybe`.
+

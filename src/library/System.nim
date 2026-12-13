@@ -30,8 +30,10 @@ when not defined(WEB):
 when not defined(WEB):
     import helpers/environment
     import helpers/parallelism
-    import helpers/stores
     import helpers/streaming
+
+import helpers/stores
+
 
 import vm/lib
 import vm/[env, errors]
@@ -109,12 +111,12 @@ proc defineModule*(moduleName: string) =
     when not defined(WEB):
 
         builtin "cd",
-            alias       = unaliased,
+            alias       = unaliased, 
             op          = opNop,
             rule        = PrefixPrecedence,
-            description = "change current working directory",
+            description = "change the current working directory",
             args        = {
-                "directory" : {String}
+                "path"  : {String}
             },
             attrs       = NoAttrs,
             returns     = {Nothing},
@@ -131,20 +133,24 @@ proc defineModule*(moduleName: string) =
             print path\current
             ; /tmp
             ..........
-            ; the working directory is shared with any child process
+            ; to go back afterwards, keep the previous directory
+            previous: path\current
+            cd "build"
+            ; do something inside `build`
+            cd previous
+            ..........
+            ; child processes start from the new directory too
             cd "/tmp"
             print execute "pwd"
             ; /tmp
             """:
                 #=======================================================
-                let target = x.s
-                if unlikely(not target.dirExists()):
-                    Error_DirectoryNotFound(target)
-
+                if unlikely(not dirExists(x.s)):
+                    Error_DirectoryNotFound(x.s)
                 try:
-                    setCurrentDir(target)
-                except CatchableError:
-                    Error_DirectoryNotFound(target)
+                    setCurrentDir(x.s)
+                except OSError as e:
+                    Error_CannotChangeDirectory(x.s, e.msg)
 
         builtin "config",
             alias       = unaliased, 
@@ -363,6 +369,8 @@ proc defineModule*(moduleName: string) =
                         cmd.add(quoteShell(args[i]))
 
                     if directly:
+                        # (whatever has been printed so far comes first)
+                        stdout.flushFile()
                         let pcode = execCmd(cmd)
 
                         if code:
@@ -396,8 +404,7 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             var errCode = QuitSuccess
 
-            when not defined(WEB):
-                savePendingStores()
+            savePendingStores()
 
             quit(errCode)
 
@@ -426,10 +433,10 @@ proc defineModule*(moduleName: string) =
             #=======================================================
             var code = 1
             if checkAttr("code"):
+                requireNormalInteger(aCode)
                 code = aCode.i
 
-            when not defined(WEB):
-                savePendingStores()
+            savePendingStores()
 
             if (hadAttr("unstyled")):
                 echo $(x)
@@ -475,12 +482,13 @@ proc defineModule*(moduleName: string) =
             ..........
             print "waiting for 2 seconds"
 
-            pause 2:s       ; let's sleep for a while
+            pause 2`s       ; let's sleep for a while
 
             print "done!"
             """:
                 #=======================================================
                 if xKind == Integer:
+                    requireNormalInteger(x)
                     cooperativePause(x.i)
                 else:
                     cooperativePause(toInt((x.q.convertTo(parseAtoms("ms"))).original))
@@ -598,7 +606,7 @@ proc defineModule*(moduleName: string) =
             ; [ :dictionary
             ;         author     :        Yanis Zafirópulos :string
             ;         copyright  :        (c) 2019-2026 :string
-            ;         version    :        0.10.0-dev+3454 :version
+            ;         version    :        0.11.0 :version
             ;         codename   :         :string
             ;         built      :        [ :date
             ;                 hour        :                12 :integer
@@ -614,9 +622,9 @@ proc defineModule*(moduleName: string) =
             ;                 utc         :                -3600 :integer
             ;         ]
             ;         deps       :        [ :dictionary
-            ;                 gmp     :                6.3.0 :version
-            ;                 mpfr    :                4.2.1 :version
-            ;                 sqlite  :                3.43.2 :version
+            ;                 gmp     :                0.2.2 :version
+            ;                 mpfr    :                0.2.2 :version
+            ;                 sqlite  :                3.54.1 :version
             ;         ]
             ;         binary     :        /Users/drkameleon/.arturo/bin/arturo :string
             ;         cpu        :        [ :dictionary
@@ -626,7 +634,9 @@ proc defineModule*(moduleName: string) =
             ;         ]
             ;         os         :        macos :literal
             ;         hostname   :        drkameleons-MacBook-Pro.local :string
-            ;         release    :        full :literal
+            ;         features   :        [ :block
+            ;                 ffi :literal
+            ;         ]
             ; ]
         """:
             #=======================================================
@@ -653,6 +663,7 @@ proc defineModule*(moduleName: string) =
                 cancel t
             """:
                 #=======================================================
+                requireNormalInteger(x)
                 let pid = x.i
 
                 # send SIGTERM (POSIX) / TerminateProcess (Windows) to the

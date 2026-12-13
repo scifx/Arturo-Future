@@ -1,6 +1,19 @@
 topic: $[topic :string] -> print ~"\n>> |topic|"
 passed: $[] -> print "[+] passed!"
 
+topic « atan2
+do [
+
+    ensure.that: "takes y first, then x" -> (pi/2) = atan2 1 0
+    ensure.that: "takes y first, then x" -> 0.0 = atan2 0 1
+    ensure.that: "works with both negative" -> 0.0000001 > abs (neg 3*pi/4) - atan2 neg 1 neg 1
+    passed
+
+    ensure.that: "matches atan" -> 0.0000001 > abs (atan 1//1.5) - atan2 1 1.5
+    passed
+
+]
+
 topic « ceil
 do [
 
@@ -29,6 +42,14 @@ do [
         ceil to :rational @[7 2]
         ceil to :rational @[neg 7 2]
     ] => integer?
+    passed
+
+    ensure.that: "works with :floating beyond 64 bits"
+        -> 100000000000000000000 = ceil 1e20
+    ensure.that: "works with negative :floating beyond 64 bits"
+        -> (neg 100000000000000000000) = ceil neg 1e20
+    ensure.that: "works with big :integer" -> 99999999999999999999 = ceil 99999999999999999999
+    ensure.that: "doesn't work with infinity" -> throws? [ceil infinite]
     passed
 
 ]
@@ -569,6 +590,18 @@ do [
 
 ]
 
+topic « factorial
+do [
+
+    ensure.that: "works with 0"         -> 1   = factorial 0
+    ensure.that: "works with :integer"  -> 120 = factorial 5
+    passed
+
+    ensure.that: "throws for negative values" -> throws? [factorial neg 1]
+    passed
+
+]
+
 topic « floor
 do [
 
@@ -597,6 +630,78 @@ do [
         floor to :rational @[7 2]
         floor to :rational @[neg 7 2]
     ] => integer?
+    passed
+
+    ensure.that: "works with :floating beyond 64 bits"
+        -> 100000000000000000000 = floor 1e20
+    ensure.that: "works with negative :floating beyond 64 bits"
+        -> (neg 100000000000000000000) = floor neg 1e20
+    ensure.that: "works with big :integer" -> 99999999999999999999 = floor 99999999999999999999
+    ensure.that: "doesn't work with infinity" -> throws? [floor infinite]
+    passed
+
+]
+
+
+topic « gcd / lcm - empty :block
+do [
+
+    ensure -> 0 = gcd []
+    ensure -> 1 = lcm []
+    passed
+
+]
+
+
+topic « lcm - big & negative results
+do [
+
+    ensure -> 18446744073709551614 = lcm [2 9223372036854775807]
+    ensure -> 12 = lcm @[neg 4 6]
+    ensure -> 4 = lcm @[neg 4]
+    ensure -> 0 = lcm [0 0]
+    passed
+
+]
+
+
+topic « odd? / even?
+do [
+
+    ensure.that: "works with positive :integer" -> and? odd? 3 not? even? 3
+    ensure.that: "works with positive :integer" -> and? even? 4 not? odd? 4
+    passed
+
+    ensure.that: "works with negative :integer" -> and? odd? neg 3 not? even? neg 3
+    ensure.that: "works with negative :integer" -> and? odd? neg 1 not? even? neg 1
+    ensure.that: "works with negative :integer" -> and? even? neg 4 not? odd? neg 4
+    passed
+
+    ensure.that: "works with big :integer" -> and? odd? (2^70)+1 not? even? (2^70)+1
+    ensure.that: "works with negative big :integer" -> and? odd? neg (2^70)+1 not? even? neg (2^70)+1
+    passed
+
+    ensure.that: "works with 0" -> and? even? 0 not? odd? 0
+    passed
+
+]
+
+topic « random
+do [
+    ensure.that: "works with limits in reverse" -> every? map 1..100 'i -> random 6 1 'x -> and? x >= 1 x =< 6
+    passed
+
+]
+
+topic « random.secure
+do [
+    xs: map 1..1000 'i -> random.secure 1 6
+
+    ensure.that: "stays within limits" -> every? xs 'x -> and? x >= 1 x =< 6
+    ensure.that: "gives every value" -> 6 = size unique xs
+    ensure.that: "works with limits in reverse" -> every? map 1..100 'i -> random.secure 6 1 'x -> and? x >= 1 x =< 6
+    ensure.that: "works with equal limits" -> 5 = random.secure 5 5
+    ensure.that: "works with :floating" -> every? map 1..100 'i -> random.secure 0.0 1.0 'x -> and? x >= 0.0 x =< 1.0
     passed
 
 ]
@@ -695,6 +800,38 @@ do [
     ensure.that: "cos 60`degrees ≈ 0.5" -> 0.1 > abs 0.5 - cos 60`degrees
     ensure.that: "cos 0`degrees = 1.0"  -> 1.0 = cos 0`degrees
     ensure.that: "tan 45`degrees ≈ 1.0" -> 0.00001 > abs 1.0 - tan 45`degrees
+    passed
+
+]
+
+print to :rational neg 0.75
+print to :rational neg 1.1
+print to :rational neg 123.456
+print to :rational neg 0.00001
+
+topic « sqrt.integer - around 2^62
+do [
+
+    ensure -> [0 1 1 1 2] = map 0..4 'x -> sqrt.integer x
+    ensure -> 2147483647 = sqrt.integer 4611686018427387903
+    ensure -> 2147483648 = sqrt.integer 4611686018427387904
+    ensure -> 3037000499 = sqrt.integer 9223372036854775807
+    passed
+
+]
+
+topic « sum - quantities
+do [
+
+    parts: @[1`m 50`cm 2`m]
+    ensure -> 3.5`m = sum parts
+    ensure -> "3.5 m" = to :string sum parts
+    ensure -> 1`m = parts\0
+    ensure -> 5`kg = sum @[5`kg]
+    ensure -> 30.5`USD = sum @[10`USD 20.5`USD]
+    ensure -> throws? [sum @[1`m 2`s]]
+    ensure -> 0 = sum []
+    ensure -> 6 = sum [1 2 3]
     passed
 
 ]

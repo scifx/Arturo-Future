@@ -13,17 +13,20 @@
 import algorithm, options, re
 import sequtils, strformat, strutils, tables
 
-when not defined(WEB):
-    import asyncdispatch, httpClient, os
+import asyncdispatch, httpClient, os
 
 import extras/miniz
 
-when not defined(WEB):
-    import helpers/io
-    import helpers/terminal
-    import helpers/url
+# TLS through mbedTLS: httpclient needs it here too
+# (e.g. in bundles that don't include the Net module)
+import extras/tls
 
-import vm/[env, errors, exec, parse, values/types]
+import helpers/io
+import helpers/terminal
+import helpers/url
+
+import vm/[env, errors, exec, parse, version, values/types, values/value]
+import vm/values/printable
 
 import vm/values/custom/[vsymbol, vversion]
 
@@ -63,10 +66,13 @@ const
 
     RepoFolder          = PackageFolder / "repos"
     RepoPackage         = RepoFolder / "{repo}@{owner}"
-    RepoPackageUrl      = "{pkg}" / "archive" / "{branch}.zip"
+    RepoPackageUrl      = "{repoUrl}" / "archive" / "{branch}.zip"
 
     # Warnings
     MalformedDepends    = "Malformed .depends field"
+    MalformedRequires   = "Malformed .requires field"
+    MalformedNeeds      = "Malformed .needs field"
+    MalformedProvides   = "Malformed .provides field"
 
 #=======================================
 # Global Variables
@@ -96,7 +102,7 @@ template ShowMessage(msg: string): untyped =
 
 template ShowWarning(msg: string): untyped =
     if VerbosePackager:
-        stdout.write bold(redColor) & "! " & resetColor() & "\n"
+        stdout.write bold(redColor) & "! " & resetColor() & msg & "\n"
         stdout.flushFile()
 
 template ShowMessageNl(msg: string, trail="..."): untyped =
@@ -153,6 +159,80 @@ proc hasUrl(item: ValueDict): Option[string] {.inline.} =
     if (item.hasKey("url") and item["url"].kind == String):
         return some(item["url"].s)
 
+proc hasRequirements(item: ValueDict): Option[ValueArray] {.inline.} =
+    ## Check if there is a .requires field in the spec
+    ## (the Arturo versions it works with, e.g. `[>= 0.10.0]`)
+    ## and return its content if it's properly set
+    ##
+    ## A version on its own means: at least that one
+    ## (`0.10.0` -> `[>= 0.10.0]`)
+
+    if item.hasKey("requires"):
+        if item["requires"].kind == Block:
+            return some(item["requires"].a)
+        elif item["requires"].kind == Version:
+            return some(@[newSymbol(greaterequal), item["requires"]])
+
+proc hasNeeds(item: ValueDict): Option[ValueArray] {.inline.} =
+    ## Check if there is a .needs field in the spec
+    ## (the optional features it needs, e.g. `[ui]`)
+    ## and return its content if it's properly set
+
+    if (item.hasKey("needs") and item["needs"].kind == Block):
+        return some(item["needs"].a)
+
+proc hasProvided(item: ValueDict): Option[ValueDict] {.inline.} =
+    ## Check if there is a .provides field in the spec
+    ## (the optional parts that can be imported on their own,
+    ## e.g. `#[cards: {src/extras/cards}]`)
+    ## and return its content if it's properly set
+
+    if item.hasKey("provides"):
+        if item["provides"].kind == Dictionary:
+            return some(item["provides"].d)
+        else:
+            ShowWarning MalformedProvides
+
+proc verifyRequirements(pkg: string, spec: ValueDict) =
+    ## Verify that the current Arturo build meets the
+    ## package's requirements - if not, it's an error:
+    ## - .requires: a comparison with Arturo's version,
+    ##   e.g. `[>= 0.10.0]` (as in: `ArturoVersion >= 0.10.0`)
+    ##   - or just a version: at least that one (e.g. `0.10.0`)
+    ## - .needs: e.g. `[ui]`, `['ffi]`
+
+    if (let requires = spec.hasRequirements(); requires.isSome):
+        let reqs = requires.get()
+        if reqs.len != 2 or reqs[0].kind != Symbol or reqs[1].kind != Version or
+           reqs[0].m notin {equal, greaterthan, greaterequal, lessthan, equalless, lessgreater}:
+            ShowWarning MalformedRequires
+        else:
+            let c = cmp(newVVersion(ArturoVersion), reqs[1].version)
+            let met = case reqs[0].m:
+                of equal:           c == 0
+                of greaterthan:     c > 0
+                of greaterequal:    c >= 0
+                of lessthan:        c < 0
+                of equalless:       c <= 0
+                else:               c != 0
+
+            if not met:
+                WillShowError()
+                Error_PackageRequiresArturo(pkg, reqs.map(proc (v: Value): string = codify(v)).join(" "), ArturoVersion)
+
+    if (let needs = spec.hasNeeds(); needs.isSome):
+        var missing: seq[string]
+        for need in needs.get():
+            if need.kind in {Word, Literal, String}:
+                if need.s notin ArturoFeatures:
+                    missing.add(need.s)
+            else:
+                ShowWarning MalformedNeeds
+
+        if missing.len > 0:
+            WillShowError()
+            Error_PackageNeedsFeatures(pkg, missing.join(", "))
+
 proc readSpec(content: string): ValueDict =
     ## Read spec from existing content;
     ## mostly for remote packages where we actually
@@ -176,9 +256,13 @@ proc getEntryPointFromSourceFolder*(folder: string): Option[string] =
 
     if (let infoPath = ("{folder}" / "info.art").fmt; infoPath.fileExists()):
         let infoArt = execDictionary(doParse(infoPath, isFile=true))
+        verifyRequirements(folder.lastPathPart(), infoArt)
 
         if (let entryName = infoArt.hasEntry(); entryName.isSome):
-            entryPoint = ("{folder}" / "{entryName.get()}.art").fmt
+            # (`entry: {src/api}` or `entry: {src/api.art}`)
+            entryPoint = folder / entryName.get()
+            if not entryPoint.endsWith(".art"):
+                entryPoint &= ".art"
 
         if (let deps = infoArt.hasDependencies(); deps.isSome):
             verifyDependencies(deps.get())
@@ -189,6 +273,34 @@ proc getEntryPointFromSourceFolder*(folder: string): Option[string] =
 
     if allOk:
         return some(entryPoint)
+
+proc splitPart(pkg: string): (string, string) =
+    ## Split `package/part` into the package's name (or path)
+    ## and the part of it we want - an empty one, if there isn't any
+    ## (with a dot in there, it's a file: e.g. `folder/file.art`)
+
+    let slash = pkg.rfind({'/', '\\'})
+    if slash > 0 and slash < pkg.high and '.' notin pkg[slash..^1]:
+        return (pkg[0..<slash], pkg[slash+1..^1])
+
+    return (pkg, "")
+
+proc getPartFromSourceFolder(folder: string, pkg: string, part: string): Option[string] =
+    ## Get the file for given part of a package,
+    ## as set by the 'provides' field in its info.art
+
+    var provided = newOrderedTable[string,Value]()
+    if (let infoPath = folder / "info.art"; infoPath.fileExists()):
+        if (let parts = execDictionary(doParse(infoPath, isFile=true)).hasProvided(); parts.isSome):
+            provided = parts.get()
+
+    if provided.hasKey(part) and provided[part].kind in {String,Literal}:
+        result = some(folder / provided[part].s)
+        if not result.get().endsWith(".art"):
+            result = some(result.get() & ".art")
+    else:
+        WillShowError()
+        Error_PackagePartNotFound(pkg, part, toSeq(provided.keys))
 
 proc getAllLocalPackages(): seq[(string,string)] =
     ## Get a list of all the packages - name & path -
@@ -459,6 +571,14 @@ proc processLocalFolder(folderPath: string): Option[string] =
             ShowMessage "Loading from local folder"
             ShowSuccess()
 
+proc processLocalFolderPart(path: string): Option[string] =
+    ## Check if it's a part of a valid package folder
+    ## and return its filepath
+
+    let (folder, part) = path.splitPart()
+    if part != "" and processLocalFolder(folder).isSome:
+        return getPartFromSourceFolder(folder, folder, part)
+
 proc processRemoteRepo(pkg: string, branch: string = "main", latest: bool = false): Option[string] =
     ## Check remote github repo with an Arturo
     ## package in it and clone it locally
@@ -467,15 +587,18 @@ proc processRemoteRepo(pkg: string, branch: string = "main", latest: bool = fals
 
         ShowMessage "Fetching repository"
 
-        var matches: array[2, string]
-        if not pkg.match(re"https://github.com/([\w\-]+)/([\w\-]+)", matches):
+        # (`https://github.com/owner/repo` or `https://github.com/owner/repo/part`)
+        var matches: array[4, string]
+        if not pkg.match(re"^(https://github\.com/([\w\-]+)/([\w\-]+)[\w\-\.]*)(?:/([\w\-]+))?/?$", matches):
             WillShowError()
             Error_PackageRepoNotCorrect(pkg)
 
         ShowSuccess()
 
-        let owner = matches[0]
-        let repo = matches[1]
+        let repoUrl = matches[0]
+        let owner = matches[1]
+        let repo = matches[2]
+        let part = matches[3]
 
         let repoFolder = RepoPackage.fmt
 
@@ -486,11 +609,13 @@ proc processRemoteRepo(pkg: string, branch: string = "main", latest: bool = fals
             except Exception as e:
                 WillShowError()
                 if e.msg.contains("404"):
-                    Error_PackageRepoNotFound(pkg)
+                    Error_PackageRepoNotFound(repoUrl)
                 else:
                     Error_PackageUnknownError(pkg)
 
-        return getEntryPointFromSourceFolder(repoFolder)
+        result = getEntryPointFromSourceFolder(repoFolder)
+        if part != "":
+            result = getPartFromSourceFolder(repoFolder, repoUrl, part)
 
 proc processLocalPackage(pkg: string, verspec: VersionSpec, latest: bool = false): Option[string] =
     ## Check for local package installed in our home folder
@@ -505,6 +630,7 @@ proc processLocalPackage(pkg: string, verspec: VersionSpec, latest: bool = false
             ShowMessage "Loading local package: {pkg} {version}".fmt
         
         let packageSpec = readSpec(pkg, version)
+        verifyRequirements(pkg, packageSpec)
 
         if not CmdlinePackager:
             ShowSuccess()
@@ -539,6 +665,9 @@ proc processRemotePackage(pkg: string, verspec: VersionSpec, doLoad: bool = true
         version = vv.get()
     else:
         Error_CorruptRemoteSpec(pkg)
+
+    # before downloading anything: does it work with this Arturo?
+    verifyRequirements(pkg, spec)
 
     let specFolder = SpecPackage.fmt
     createDir(specFolder)
@@ -733,15 +862,28 @@ proc getEntryForPackage*(
         # maybe it's a folder with a "package" in it?
         if (result = processLocalFolder(pkg); result.isSome):
             return
+
+        # or a part of one? (`folder/part`)
+        if (result = processLocalFolderPart(pkg); result.isSome):
+            return
     
     # maybe it's a github repository url?
     if (result = processRemoteRepo(pkg, branch, latest); result.isSome):
         return
 
     # maybe it's a package we already have locally?
-    if (result = processLocalPackage(pkg, verspec, latest); result.isSome):
-        return
+    let (name, part) = pkg.splitPart()
+    if name.startsWith(".") or name.contains({'/', '\\'}):
+        # just a path to something that isn't there
+        return none(string)
+
+    result = processLocalPackage(name, verspec, latest)
     
     # maybe it's a remote package we should fetch?
-    if (result = processRemotePackage(pkg, verspec); result.isSome):
-        return
+    if result.isNone:
+        result = processRemotePackage(name, verspec)
+
+    # do we want just a part of it?
+    if result.isSome and part != "":
+        if (let localPackage = lookupLocalPackageVersion(name, verspec); localPackage.isSome):
+            return getPartFromSourceFolder(localPackage.get().loc, name, part)

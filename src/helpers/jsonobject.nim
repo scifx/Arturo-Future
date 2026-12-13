@@ -15,7 +15,7 @@
 # Libraries
 #=======================================
 
-import std/json, sequtils, sugar
+import std/[json, math], sequtils, sugar
 import tables, unicode
 
 import helpers/objects
@@ -23,6 +23,9 @@ import helpers/objects
 when defined(WEB):
     import jsffi, strutils
 
+import vm/errors
+when not defined(WEB):
+    import vm/faults
 import vm/values/[printable, value]
 import vm/values/custom/[vregex, verror]
 
@@ -39,18 +42,23 @@ proc generateJsonNode*(n: Value): JsonNode =
     ## as nil, which then crashed `jsonFromValue` / produced invalid JSON
     ## for anything richer than a scalar — including a Block/Dictionary
     ## that merely *contained* a function.
+    when not defined(WEB): checkNesting()
     case n.kind
         of Null         : result = newJNull()
         of Logical      : result = newJBool(if isTrue(n): true else: false)
         of Integer      :
-            if likely(n.iKind == NormalInteger):
+            if n.iKind == NormalInteger:
                 result = newJInt(n.i)
             else:
-                # Do not stringify n.bi here: GMP `$`(Int) lives in
-                # helpers/bignums and is not in scope. valueAsString already
-                # does the right thing for BigInteger on every backend.
-                result = newJString(valueAsString(n))
-        of Floating     : result = newJFloat(n.f)
+                # a raw number - i.e. as many digits as it takes
+                # (that's what std/json parses big integers into, too)
+                result = parseJson($(n))
+        of Floating     :
+            # there's no infinity or NaN in JSON
+            if n.f.classify in {fcInf, fcNegInf, fcNan}:
+                result = newJNull()
+            else:
+                result = newJFloat(n.f)
         of Version      : result = newJString($(n))
         of Type         : result = newJString($(n.t))
         of Char         : result = newJString($(n.c))
@@ -69,15 +77,15 @@ proc generateJsonNode*(n: Value): JsonNode =
         of Symbol,
            SymbolLiteral: result = newJString($(n.m))
         of Unit         : result = newJString($(n.u))
-        of Quantity     : result = newJString($(n.q))
+        of Quantity     : result = newJString($(n))
         of Error        : result = newJString($(n.err))
         of ErrorKind    : result = newJString($(n.errKind))
         of Regex        : result = newJString($(n.rx))
         of Color        : result = newJString($(n))
         of Date         : result = newJString($(n))
-        of Complex,
-           Rational     : result = newJString($(n))
-        of Binary       : result = newJNull()
+        of Binary       : result = newJString($(n))
+        of Complex      : result = newJString($(n))
+        of Rational     : result = newJString($(n))
         of Inline,
            Block        :
            result = newJArray()
@@ -110,13 +118,20 @@ proc generateJsonNode*(n: Value): JsonNode =
            Task,
            Event,
            Channel,
+           Pointer,
            Nothing,
            Any          : result = newJNull()
 
 proc parseJsonNode*(n: JsonNode): Value =
 
     case n.kind
-        of JString  : result = newString(n.str)
+        of JString  : 
+            # integers too big for a JInt are kept as raw numbers:
+            # strings, that are not printed in quotes
+            if n.str.len > 0 and n.str[0] in {'-', '0'..'9'} and ($(n))[0] != '"':
+                result = newInteger(n.str)
+            else:
+                result = newString(n.str)
         of JInt     : result = newInteger(int(n.num))
         of JFloat   : result = newFloating(n.fnum)
         of JBool    : result = newLogical(n.bval)
@@ -159,11 +174,13 @@ when defined(WEB):
             of Symbol,
                SymbolLiteral: result = toJs($(n.m))
             of Unit         : result = toJs($(n.u))
-            of Quantity     : result = toJs($(n.q))
+            of Quantity     : result = toJs($(n))
             of Regex        : result = toJs($(n.rx))
             of Color        : result = toJs($(n))
             of Date         : result = toJs($(n))
-            of Binary       : discard
+            of Binary       : result = toJs($(n))
+            of Complex      : result = toJs($(n))
+            of Rational     : result = toJs($(n))
             of Inline,
                Block        : 
                 var ret: seq[JsObject]
@@ -187,9 +204,7 @@ when defined(WEB):
                 result = newJsObject()
                 for k,v in pairs(n.sto.data):
                     result[cstring(k)] = generateJsObject(v)
-            of Complex,
-               Rational,
-               Function,
+            of Function,
                Database,
                PathLiteral,
                Error,
@@ -201,6 +216,7 @@ when defined(WEB):
                Task,
                Event,
                Channel,
+               Pointer,
                Nothing,
                Any          : discard
 
@@ -237,7 +253,10 @@ when defined(WEB):
 #=======================================
 
 proc valueFromJson*(src: string): Value =
-    parseJsonNode(parseJson(src))
+    let node =
+        try: parseJson(src)
+        except JsonParsingError as e: Error_ParsingFailed("JSON", e.msg); nil
+    parseJsonNode(node)
 
 proc jsonFromValue*(val: Value, pretty: bool = true): string =
     var node = generateJsonNode(val)

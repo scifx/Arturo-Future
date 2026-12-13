@@ -12,6 +12,8 @@
 
 when not defined(WEB):
     import re
+else:
+    import std/jsre
 import strutils, tables, uri
 
 import vm/values/value
@@ -25,11 +27,18 @@ import vm/values/value
 #  labels: helpers, enhancement, open discussion
 
 func isUrl*(s: string): bool {.inline.} =
-    when not defined(WEB):
-        
-        return s.contains("localhost:") or s.match(re"^(?:http(s)?:\/\/)[\w.-]+(?:\.[\w\.-]+)+[\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=.]+$")
-    else:
+    # (both RegExes need one of these prefixes - so anything
+    # else, like a plain path, doesn't have to go through them)
+    if not (s.startsWith("http") or s.startsWith("localhost:")):
         return false
+
+    when not defined(WEB):
+        return s.match(re"^localhost:\d+(?:[/?#][\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=%\x80-\xff]*)?$") or s.match(re"^https?:\/\/(?:[\w\-\._~!\$&'\(\)\*\+,;=:%\x80-\xff]*@)?(?:[\w\x80-\xff][\w.\-\x80-\xff]*|\[[0-9a-fA-F:.]+\])(?::\d*)?(?:[/?#][\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=%\x80-\xff]*)?$")
+    else:
+        # (the same RegExes - with JS strings being UTF-16, 
+        # `\x80-\xff` becomes `\u0080-\uffff`)
+        let str = cstring(s)
+        return str.contains(newRegExp(cstring(r"^localhost:\d+(?:[/?#][\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=%\u0080-\uffff]*)?$"))) or str.contains(newRegExp(cstring(r"^https?:\/\/(?:[\w\-\._~!\$&'\(\)\*\+,;=:%\u0080-\uffff]*@)?(?:[\w\u0080-\uffff][\w.\-\u0080-\uffff]*|\[[0-9a-fA-F:.]+\])(?::\d*)?(?:[/?#][\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=%\u0080-\uffff]*)?$")))
 
 func parseUrlComponents*(s: string): OrderedTable[string,Value] {.inline.} =
     var res = initUri()

@@ -1,34 +1,3 @@
->> currencies
-
->> currencies - currency? (hidden)
-[+] passed!
-
->> currencies - basic math
-[+] passed!
-[+] passed!
-[+] passed!
-
->> currencies - conforms?
-[+] passed!
-[+] passed!
-
->> currencies - property
-[+] passed!
-[+] passed!
-
->> currencies - scalar
-[+] passed!
-
->> currencies - specify
-[+] passed!
-
->> currencies - units
-[+] passed!
-[+] passed!
-
->> currencies - alternative names
-[+] passed!
-
 >> length
 
 >> length - length?
@@ -957,6 +926,9 @@
 >> temperature - math // conversions
 [+] passed!
 
+>> temperature - comparisons
+[+] passed!
+
 >> temperature - conforms?
 [+] passed!
 [+] passed!
@@ -1336,4 +1308,19 @@
 [+] passed!
 
 >> luminousFlux - alternative names
+[+] passed!
+
+>> in-place operations
+[+] passed!
+
+>> definitions
+[+] passed!
+
+>> powers
+[+] passed!
+
+>> printing
+[+] passed!
+
+>> adding/subtracting 1 of a unit
 [+] passed!

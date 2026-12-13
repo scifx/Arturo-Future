@@ -25,25 +25,44 @@ when not defined(WEB):
 
     import extras/miniz
  
-    when defined(PARSERS):
-        import helpers/html
-        import helpers/markdown
-        import helpers/toml
-        import helpers/xml
+    import helpers/html
+    import helpers/markdown
+    import helpers/toml
+    import helpers/xml
+    import helpers/yaml
 
     import helpers/csv
     import helpers/datasource
-    import helpers/io
+    import helpers/[bcode, io]
     import helpers/iteratorstate
     import helpers/jsonobject
     import helpers/parallelism
     import helpers/url
 
     import vm/lib
-    import vm/[bytecode, errors, parse]
+    import vm/[bytecode, errors]
 
 when defined(BUNDLE):
     import vm/bundle/resources
+
+#=======================================
+# Helpers
+#=======================================
+
+when not defined(WEB):
+
+    proc asFileContents(v: Value): string =
+        # strings (& bytes) go as they are;
+        # any other value is written as code
+        case v.kind:
+            of String, Word, Literal, Label, Attribute, AttributeLabel:
+                v.s
+            of Binary:
+                var s = newString(v.n.len)
+                if v.n.len > 0: copyMem(addr s[0], unsafeAddr v.n[0], v.n.len)
+                s
+            else:
+                codify(v, pretty=true)
 
 #=======================================
 # Definitions
@@ -172,7 +191,7 @@ when not defined(WEB):
             writeToFile(path, existing)
         else:
             writeToFile(path, collected, append = append)
- 
+
 proc defineModule*(moduleName: string) =
 
     #----------------------------
@@ -204,15 +223,17 @@ proc defineModule*(moduleName: string) =
                 #=======================================================
                 var target = y.s
                 if (hadAttr("directory")): 
+                    if not dirExists(x.s):
+                        Error_DirectoryNotFound(x.s)
                     try:
                         copyDirWithPermissions(x.s, move target)
-                    except OSError:
-                        discard
+                    except OSError as e:
+                        Error_FileOperationFailed("copy", x.s, e.msg)
                 else: 
                     try:
                         copyFileWithPermissions(x.s, move target)
-                    except OSError:
-                        discard
+                    except OSError as e:
+                        Error_FileOperationFailed("copy", x.s, e.msg)
 
         builtin "delete",
             alias       = unaliased, 
@@ -231,13 +252,13 @@ proc defineModule*(moduleName: string) =
             ; file deleted
             """:
                 #=======================================================
-                if (hadAttr("directory")): 
-                    try:
+                try:
+                    if (hadAttr("directory")): 
                         removeDir(x.s)
-                    except OSError:
-                        discard
-                else: 
-                    discard tryRemoveFile(x.s)
+                    else: 
+                        removeFile(x.s)
+                except OSError as e:
+                    Error_FileOperationFailed("delete", x.s, e.msg)
 
         builtin "move",
             alias       = unaliased, 
@@ -261,16 +282,13 @@ proc defineModule*(moduleName: string) =
             """:
                 #=======================================================
                 var target = y.s
-                if (hadAttr("directory")): 
-                    try:
+                try:
+                    if (hadAttr("directory")): 
                         moveDir(x.s, move target)
-                    except OSError:
-                        discard
-                else: 
-                    try:
+                    else: 
                         moveFile(x.s, move target)
-                    except OSError:
-                        discard
+                except OSError as e:
+                    Error_FileOperationFailed("move", x.s, e.msg)
 
         builtin "permissions",
             alias       = unaliased, 
@@ -311,19 +329,22 @@ proc defineModule*(moduleName: string) =
                 try:
                     if (checkAttr("set")):
                         var source = x.s
-                        var perms: set[FilePermission]
+                        var perms = getFilePermissions(source)
 
-                        if aSet.d.hasKey("user") and aSet.d["user"].d.hasKey("read"): perms.incl(fpUserRead)
-                        if aSet.d.hasKey("user") and aSet.d["user"].d.hasKey("write"): perms.incl(fpUserWrite)
-                        if aSet.d.hasKey("user") and aSet.d["user"].d.hasKey("execute"): perms.incl(fpUserExec)
-
-                        if aSet.d.hasKey("group") and aSet.d["group"].d.hasKey("read"): perms.incl(fpGroupRead)
-                        if aSet.d.hasKey("group") and aSet.d["group"].d.hasKey("write"): perms.incl(fpGroupWrite)
-                        if aSet.d.hasKey("group") and aSet.d["group"].d.hasKey("execute"): perms.incl(fpGroupExec)
-
-                        if aSet.d.hasKey("others") and aSet.d["others"].d.hasKey("read"): perms.incl(fpOthersRead)
-                        if aSet.d.hasKey("others") and aSet.d["others"].d.hasKey("write"): perms.incl(fpOthersWrite)
-                        if aSet.d.hasKey("others") and aSet.d["others"].d.hasKey("execute"): perms.incl(fpOthersExec)
+                        for (who, flags) in [
+                            ("user",   [fpUserRead,   fpUserWrite,   fpUserExec]),
+                            ("group",  [fpGroupRead,  fpGroupWrite,  fpGroupExec]),
+                            ("others", [fpOthersRead, fpOthersWrite, fpOthersExec])
+                        ]:
+                            if aSet.d.hasKey(who) and aSet.d[who].kind == Dictionary:
+                                let entry {.cursor.} = aSet.d[who].d
+                                for i, what in ["read", "write", "execute"]:
+                                    if entry.hasKey(what):
+                                        let v {.cursor.} = entry[what]
+                                        if v.kind == Null or isFalse(v):
+                                            perms.excl(flags[i])
+                                        else:
+                                            perms.incl(flags[i])
 
                         setFilePermissions(move source, move perms)
                     else:
@@ -351,11 +372,6 @@ proc defineModule*(moduleName: string) =
                 except OSError:
                     push(VNULL)
 
-        # TODO(Files\read) add support for different delimiters when in `.csv` mode
-        #  this could be something as simple as `.with:` or `.delimiter:`, or `.delimited:`
-        #  also see: https://github.com/arturo-lang/arturo/pull/1008#issuecomment-1450571702
-        #  labels:library,enhancement
-
         builtin "read",
             alias       = doublearrowleft, 
             op          = opNop,
@@ -380,6 +396,7 @@ proc defineModule*(moduleName: string) =
                         "xml"           : ({Logical},"read XML into node dictionary"),
                         "markdown"      : ({Logical},"read Markdown and convert to HTML"),
                         "toml"          : ({Logical},"read TOML into value"),
+                        "yaml"          : ({Logical},"read YAML into value"),
                         "bytecode"      : ({Logical},"read file as Arturo bytecode"),
                         "binary"        : ({Logical},"read as binary"),
                         "file"          : ({Logical},"read as file (throws an error if not valid)"),
@@ -431,6 +448,9 @@ proc defineModule*(moduleName: string) =
             ; read fixed-size binary buffers lazily
             bytes: read.binary.buffer:1024 "image.bin"
             first bytes
+            ..........
+            ; or YAML
+            config: read.yaml "config.yaml"
             ..........
             ; or even convert Markdown to HTML on-the-fly
             html: read.markdown "## Hello"     ; "<h2>Hello</h2>"
@@ -489,11 +509,11 @@ proc defineModule*(moduleName: string) =
                     if hadAttr("bytecode"):    attrSuffix &= ".bytecode"
                     if hadAttr("binary"):      attrSuffix &= ".binary"
                     if hadAttr("file"):        attrSuffix &= ".file"
-                    when defined(PARSERS):
-                        if hadAttr("html"):     attrSuffix &= ".html"
-                        if hadAttr("xml"):      attrSuffix &= ".xml"
-                        if hadAttr("markdown"): attrSuffix &= ".markdown"
-                        if hadAttr("toml"):     attrSuffix &= ".toml"
+                    if hadAttr("html"):     attrSuffix &= ".html"
+                    if hadAttr("xml"):      attrSuffix &= ".xml"
+                    if hadAttr("markdown"): attrSuffix &= ".markdown"
+                    if hadAttr("toml"):     attrSuffix &= ".toml"
+                    if hadAttr("yaml"):     attrSuffix &= ".yaml"
                     if checkAttr("delimiter"): attrSuffix &= ".delimiter:" & codify(aDelimiter)
                     push spawnAsTask("read" & attrSuffix & " " & codify(x))
                     return
@@ -506,11 +526,11 @@ proc defineModule*(moduleName: string) =
                     let asBinary      = hadAttr("binary")
                     let hasDelim      = checkAttr("delimiter")
                     let delim         = if hasDelim: aDelimiter.c.char() else: ','
-                    when defined(PARSERS):
-                        let asHtml     = hadAttr("html")
-                        let asXml      = hadAttr("xml")
-                        let asMarkdown = hadAttr("markdown")
-                        let asToml     = hadAttr("toml")
+                    let asHtml     = hadAttr("html")
+                    let asXml      = hadAttr("xml")
+                    let asMarkdown = hadAttr("markdown")
+                    let asToml     = hadAttr("toml")
+                    let asYaml     = hadAttr("yaml")
                     let post = proc(src: string): Value =
                         if asBinary:
                             var bs: seq[byte] = newSeq[byte](src.len)
@@ -523,11 +543,11 @@ proc defineModule*(moduleName: string) =
                                 return parseCsvInput(src, withHeaders=asWithHeaders, withDelimiter=delim)
                             else:
                                 return parseCsvInput(src, asWithHeaders)
-                        when defined(PARSERS):
-                            if asToml: return parseTomlString(src)
-                            if asMarkdown: return parseMarkdownInput(src)
-                            if asHtml: return parseHtmlInput(src)
-                            if asXml: return parseXMLInput(src)
+                        if asToml: return parseTomlString(src)
+                        if asYaml: return valueFromYaml(src)
+                        if asMarkdown: return parseMarkdownInput(src)
+                        if asHtml: return parseHtmlInput(src)
+                        if asXml: return parseXMLInput(src)
                         return newString(src)
                     let asyncTask =
                         if x.s.isUrl(): spawnAsyncReadUrl(x.s, post)
@@ -540,7 +560,8 @@ proc defineModule*(moduleName: string) =
 
                 if (hadAttr("binary")):
                     var f: File
-                    discard f.open(x.s)
+                    if not f.open(x.s):
+                        Error_FileNotFound(x.s)
                     var b: seq[byte] = newSeq[byte](f.getFileSize())
                     discard f.readBytes(b, 0, f.getFileSize())
 
@@ -549,7 +570,7 @@ proc defineModule*(moduleName: string) =
                     push(newBinary(b))
                 else:
                     when defined(BUNDLE):
-                        let (src, tp) = (getBundledResource(x.s)[0], FileData)
+                        let (src, tp) = getBundledOrSource(x.s)
                     else:
                         let (src, tp) = getSource(x.s)
 
@@ -567,21 +588,24 @@ proc defineModule*(moduleName: string) =
                         else:
                             push(parseCsvInput(src, (hadAttr("withHeaders"))))
                     elif (hadAttr("bytecode")):
-                        let bcode = readBytecode(x.s)
-                        let parsed = doParse(bcode[0], isFile=false).a[0]
-                        push(newBytecode(Translation(constants: parsed.a, instructions: bcode[1])))
+                        var dataS: string
+                        var codeS: seq[byte]
+                        if not fileExists(x.s):
+                            Error_FileNotFound(x.s)
+                        if not readBytecode(x.s, dataS, codeS):
+                            Error_FileOperationFailed("read bytecode from", x.s, "not a valid bytecode file")
+                        push(newBytecode(Translation(constants: deserializeConstants(dataS), instructions: codeS)))
                     else:
-                        when defined(PARSERS):
-                            if (hadAttr("toml")):
-                                push(parseTomlString(src))
-                            elif (hadAttr("markdown")):
-                                push(parseMarkdownInput(src))
-                            elif (hadAttr("html")):
-                                push(parseHtmlInput(src))
-                            elif (hadAttr("xml")):
-                                push(parseXMLInput(src))
-                            else:
-                                push(newString(src))
+                        if (hadAttr("toml")):
+                            push(parseTomlString(src))
+                        elif (hadAttr("yaml")):
+                            push(valueFromYaml(src))
+                        elif (hadAttr("markdown")):
+                            push(parseMarkdownInput(src))
+                        elif (hadAttr("html")):
+                            push(parseHtmlInput(src))
+                        elif (hadAttr("xml")):
+                            push(parseXMLInput(src))
                         else:
                             push(newString(src))
                             
@@ -606,18 +630,14 @@ proc defineModule*(moduleName: string) =
             ; file renamed
             """:
                 #=======================================================
-                var source = x.s
                 var target = y.s
-                if (hadAttr("directory")): 
-                    try:
-                        moveDir(move source, move target)
-                    except OSError:
-                        discard
-                else: 
-                    try:
-                        moveFile(move source, move target)
-                    except OSError:
-                        discard
+                try:
+                    if (hadAttr("directory")): 
+                        moveDir(x.s, move target)
+                    else: 
+                        moveFile(x.s, move target)
+                except OSError as e:
+                    Error_FileOperationFailed("rename", x.s, e.msg)
 
         builtin "symlink",
             alias       = unaliased,
@@ -644,15 +664,14 @@ proc defineModule*(moduleName: string) =
             ; to our desktop
             """:
                 #=======================================================
-                var source = x.s
                 var target = y.s
                 try:
                     if (hadAttr("hard")):
-                        createHardlink(move source, move target)
+                        createHardlink(x.s, move target)
                     else:
-                        createSymlink(move source, move target)
-                except OSError:
-                    discard
+                        createSymlink(x.s, move target)
+                except OSError as e:
+                    Error_FileOperationFailed("create link to", x.s, e.msg)
         
         builtin "timestamp",
             alias       = unaliased, 
@@ -729,7 +748,8 @@ proc defineModule*(moduleName: string) =
                 "append"        : ({Logical},"append to given file"),
                 "directory"     : ({Logical},"create directory at path"),
                 "json"          : ({Logical},"write value as Json"),
-                "compact"       : ({Logical},"produce compact, non-prettified Json code"),
+                "yaml"          : ({Logical},"write value as YAML"),
+                "compact"       : ({Logical},"produce compact, non-prettified Json code (or flow-style YAML)"),
                 "binary"        : ({Logical},"write as binary"),
                 "buffer"        : ({Integer},"write content in fixed-size chunks; argument is chunk size"),
                 "seek"          : ({Integer},"start writing at the given byte offset"),
@@ -742,6 +762,9 @@ proc defineModule*(moduleName: string) =
             ..........
             ; we can also write any type of data as JSON
             write.json myData "data.json"
+            ..........
+            ; or YAML
+            write.yaml myData "data.yaml"
             ..........
             ; append to an existing file
             write.append "Yes, Hello again!" "somefile.txt"
@@ -756,8 +779,16 @@ proc defineModule*(moduleName: string) =
             ; stream binary chunks to disk
             bytes: read.binary.buffer:1024 "image.bin"
             write.binary.buffer:1024 bytes "copy.bin"
+            ..........
+            ; any other value is written as code
+            write #[name: "John" age: 34] "data.art"
+            print do read "data.art"        ; [name:John age:34]
             """:
                 #=======================================================
+                template requireBytes() =
+                    if xKind notin {Binary, String}:
+                        Error_IncompatibleValueType("write .binary", valueKind(x), ":binary or :string")
+
                 let explicitAsync = hadAttr("async")
 
                 let bufferMode = getAttr("buffer")
@@ -784,11 +815,13 @@ proc defineModule*(moduleName: string) =
                         writeBufferedTextSource(y.s, x, bufferVal.i, append = hadAttr("append"), seekPos = seekPos)
                     return
 
-                if explicitAsync and (xKind == Bytecode or hadAttr("directory") or y.kind == Null):
+                let asDirectory = hadAttr("directory")
+                if explicitAsync and (xKind == Bytecode or asDirectory or y.kind == Null):
                     var attrSuffix = ""
                     if hadAttr("append"):    attrSuffix &= ".append"
-                    if hadAttr("directory"): attrSuffix &= ".directory"
+                    if asDirectory:          attrSuffix &= ".directory"
                     if hadAttr("json"):      attrSuffix &= ".json"
+                    if hadAttr("yaml"):      attrSuffix &= ".yaml"
                     if hadAttr("compact"):   attrSuffix &= ".compact"
                     if hadAttr("binary"):    attrSuffix &= ".binary"
                     let pathSrc = if y.kind == Null: "null" else: codify(y)
@@ -796,18 +829,19 @@ proc defineModule*(moduleName: string) =
                     return
 
                 if (explicitAsync or not onMainFiber()) and
-                   xKind != Bytecode and not hadAttr("directory") and y.kind != Null:
+                   xKind != Bytecode and not asDirectory and y.kind != Null:
                     let path = y.s
                     let append = hadAttr("append")
                     let payload =
                         if hadAttr("binary"):
-                            var s = newString(x.n.len)
-                            if x.n.len > 0: copyMem(addr s[0], unsafeAddr x.n[0], x.n.len)
-                            s
+                            requireBytes()
+                            asFileContents(x)
                         elif hadAttr("json"):
                             jsonFromValue(x, pretty=(not hadAttr("compact")))
+                        elif hadAttr("yaml"):
+                            yamlFromValue(x, pretty=(not hadAttr("compact")))
                         else:
-                            x.s
+                            asFileContents(x)
                     let asyncTask = spawnAsyncWrite(path, payload, append)
                     if explicitAsync:
                         push asyncTask
@@ -816,24 +850,39 @@ proc defineModule*(moduleName: string) =
                     return
 
                 if xKind==Bytecode:
-                    let dataS = codify(newBlock(y.trans.constants), unwrapped=true, safeStrings=true)
+                    let dataS = serializeConstants(x.trans.constants)
                     let codeS = x.trans.instructions
-                    discard writeBytecode(dataS, codeS, y.s)
+                    if not writeBytecode(dataS, codeS, y.s):
+                        Error_FileOperationFailed("write to", y.s, lastFileError())
                 else:
-                    if (hadAttr("directory")):
-                        createDir(y.s)
+                    if asDirectory:
+                        try:
+                            createDir(y.s)
+                        except OSError as e:
+                            Error_FileOperationFailed("create directory", y.s, e.msg)
                     else:
-                        if (hadAttr("binary")):
-                            writeToFile(y.s, x.n, append = (hadAttr("append")))
-                        else:
-                            if (hadAttr("json")):
-                                let rez = jsonFromValue(x, pretty=(not hadAttr("compact")))
-                                if y.kind==String:
-                                    writeToFile(y.s, rez, append = (hadAttr("append")))
-                                else:
-                                    push(newString(rez))
+                        try:
+                            if (hadAttr("binary")):
+                                requireBytes()
+                                writeToFile(y.s, asFileContents(x), append = (hadAttr("append")))
                             else:
-                                writeToFile(y.s, x.s, append = (hadAttr("append")))
+                                let asJson = hadAttr("json")
+                                let asYaml = hadAttr("yaml")
+                                if asJson or asYaml:
+                                    let pretty = not hadAttr("compact")
+                                    let rez =
+                                        if asJson: jsonFromValue(x, pretty=pretty)
+                                        else:      yamlFromValue(x, pretty=pretty)
+                                    if y.kind==String:
+                                        writeToFile(y.s, rez, append = (hadAttr("append")))
+                                    else:
+                                        push(newString(rez))
+                                elif y.kind == Null:
+                                    Error_IncompatibleValueType(currentBuiltinName, valueKind(y), ":string (or .json/.yaml)")
+                                else:
+                                    writeToFile(y.s, asFileContents(x), append = (hadAttr("append")))
+                        except IOError as e:
+                            Error_FileOperationFailed("write to", y.s, e.msg)
 
         builtin "zip",
             alias       = unaliased, 

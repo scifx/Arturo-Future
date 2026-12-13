@@ -313,10 +313,18 @@ else:
 
   var errno {.importc, header: "<errno.h>".}: cint
 
-  when defined(bsd):
+  when defined(freebsd):
+    # libc's own iconv - without <iconv.h>, since the one from
+    # ports (in /usr/local/include) would point us to libiconv
+    {.pragma: importIconv, cdecl.}
+  elif defined(bsd):
     {.pragma: importIconv, cdecl, header: "<iconv.h>".}
-    when defined(freebsd) or defined(openbsd):
+    when defined(openbsd):
       {.passL: "-liconv".}
+  elif defined(MUSL):
+    # fully static build: no loading of shared libraries
+    # (& musl's iconv is part of its libc anyway)
+    {.pragma: importIconv, cdecl, header: "<iconv.h>".}
   else:
     {.pragma: importIconv, cdecl, dynlib: iconvDll.}
 

@@ -304,23 +304,22 @@ const
 # ------------------- ZIP archive reading/writing
 
 type #FC defininf missing types
-  time_t = cint
+  time_t = int
   size_t = cint
 
 when not(defined(MINIZ_NO_ARCHIVE_APIS)):
   const
     MZ_ZIP_MAX_IO_BUF_SIZE* = 64 * 1024
-    MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE* = 260
-    MZ_ZIP_MAX_ARCHIVE_FILE_COMMENT_SIZE* = 256
+    MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE* = 512
+    MZ_ZIP_MAX_ARCHIVE_FILE_COMMENT_SIZE* = 512
   type
     mz_zip_archive_file_stat* {.bycopy.} = object
       m_file_index*: mz_uint32
-      m_central_dir_ofs*: mz_uint32
+      m_central_dir_ofs*: mz_uint64
       m_version_made_by*: mz_uint16
       m_version_needed*: mz_uint16
       m_bit_flag*: mz_uint16
-      m_method*: mz_uint16    
-      m_time*: time_t         
+      m_method*: mz_uint16
       m_crc32*: mz_uint32
       m_comp_size*: mz_uint64
       m_uncomp_size*: mz_uint64
@@ -328,33 +327,41 @@ when not(defined(MINIZ_NO_ARCHIVE_APIS)):
       m_external_attr*: mz_uint32
       m_local_header_ofs*: mz_uint64
       m_comment_size*: mz_uint32
+      m_is_directory*: mz_bool
+      m_is_encrypted*: mz_bool
+      m_is_supported*: mz_bool
       m_filename*: array[MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE, char]
       m_comment*: array[MZ_ZIP_MAX_ARCHIVE_FILE_COMMENT_SIZE, char]
+      m_time*: time_t
 
     mz_file_read_func* = proc (pOpaque: pointer; file_ofs: mz_uint64;
                                pBuf: pointer; n: csize_t): csize_t {.noconv.}
     mz_file_write_func* = proc (pOpaque: pointer; file_ofs: mz_uint64;
                                 pBuf: pointer; n: csize_t): csize_t {.noconv.}
+    mz_file_needs_keepalive* = proc (pOpaque: pointer): mz_bool {.noconv.}
   type
     mz_zip_internal_state_tag* = object
 
   type
     mz_zip_internal_state* = mz_zip_internal_state_tag
-    mz_zip_mode* = enum
+    mz_zip_mode* {.size: sizeof(cint).} = enum
       MZ_ZIP_MODE_INVALID = 0, MZ_ZIP_MODE_READING = 1, MZ_ZIP_MODE_WRITING = 2,
       MZ_ZIP_MODE_WRITING_HAS_BEEN_FINALIZED = 3
     mz_zip_archive* = object
       m_archive_size*: mz_uint64
       m_central_directory_file_ofs*: mz_uint64
-      m_total_files*: mz_uint
+      m_total_files*: mz_uint32
       m_zip_mode*: mz_zip_mode
-      m_file_offset_alignment*: mz_uint
+      m_zip_type*: cint
+      m_last_error*: cint
+      m_file_offset_alignment*: mz_uint64
       m_pAlloc*: mz_alloc_func
       m_pFree*: mz_free_func
       m_pRealloc*: mz_realloc_func
       m_pAlloc_opaque*: pointer
       m_pRead*: mz_file_read_func
       m_pWrite*: mz_file_write_func
+      m_pNeeds_keepalive*: mz_file_needs_keepalive
       m_pIO_opaque*: pointer
       m_pState*: ptr mz_zip_internal_state
 
@@ -840,66 +847,70 @@ proc compressBytes*(src: seq[byte], level: int = 6): seq[byte] =
   return cast[seq[uint8]](compressString(cast[string](src), level))
 
 proc uncompressString*(zsrc: string): string =
-  var maxLenOut = zsrc.len * 1000
-  result = newString(maxLenOut)
-  var uncompressedSize = uint64 maxLenOut
-  var status = mz_uncompress(cast[ptr uint8](result.cstring), cast[ptr mz_ulong](addr uncompressedSize), cast[ptr uint8](cstring zsrc), mz_ulong zsrc.len)
-  assert status == 0
-  result.setLen(uncompressedSize)
+  # we don't know the uncompressed size beforehand,
+  # so we start with a guess and grow the buffer as needed
+  var maxLenOut = max(zsrc.len * 8, 1024)
+  while true:
+    result = newString(maxLenOut)
+    var uncompressedSize = mz_ulong maxLenOut
+    let status = mz_uncompress(cast[ptr uint8](result.cstring), addr uncompressedSize, cast[ptr uint8](cstring zsrc), mz_ulong zsrc.len)
+    if status == MZ_OK:
+      result.setLen(int uncompressedSize)
+      return
+    elif status == MZ_BUF_ERROR and maxLenOut < high(int32):
+      maxLenOut = min(maxLenOut * 4, int high(int32))
+    else:
+      raise newException(ValueError, "corrupted compressed data")
 
 proc uncompressBytes*(zsrc: seq[byte]): seq[byte] =
   return cast[seq[uint8]](uncompressString(cast[string](zsrc)))
 
+proc isInside(path, folder: string): bool =
+  ## (both being absolute & normalized)
+  path == folder or path.startsWith(folder.strip(leading=false, chars={DirSep, AltSep}) & DirSep)
+
 proc zip*(files: seq[string], filepath: string) =
+  for f in files:
+    if not fileExists(f): raise newException(IOError, "file not found: " & f)
   var pZip: ptr mz_zip_archive = cast[ptr mz_zip_archive](alloc0(sizeof(mz_zip_archive)))
-  discard pZip.mz_zip_writer_init_file(filepath.cstring, 0)
+  defer: dealloc(pZip)
+  if pZip.mz_zip_writer_init_file(filepath.cstring, 0) == 0:
+    raise newException(IOError, "cannot create archive: " & filepath)
+  defer: discard pZip.mz_zip_writer_end()
   var comment: pointer
   for f in files:
-    discard pZip.mz_zip_writer_add_file(f.extractFileName.cstring, f.extractFileName.cstring, comment, 0, cast[mz_uint](MZ_DEFAULT_COMPRESSION))
-  discard pZip.mz_zip_writer_finalize_archive()
-  discard pZip.mz_zip_writer_end()
-  dealloc(pZip)
-
-proc unzip*(src, dst: string) =
-  var pZip: ptr mz_zip_archive = cast[ptr mz_zip_archive](alloc0(sizeof(mz_zip_archive)))
-  discard pZip.mz_zip_reader_init_file(src.cstring, 0)
-  let total = pZip.mz_zip_reader_get_num_files()
-  if total == 0:
-    return
-  for i in 0..total-1:
-    let isDir = pZip.mz_zip_reader_is_file_a_directory(i)
-    if isDir == 0:
-      # Extract file
-      let size = pZip.mz_zip_reader_get_filename(i, nil, 0)
-      var filename: cstring = cast[cstring](alloc(size))
-      discard pZip.mz_zip_reader_get_filename(i, filename, size)
-      let dest = dst / $filename
-      dest.parentDir.createDir()
-      dest.writeFile("")
-      discard pZip.mz_zip_reader_extract_to_file(i, cstring(dest), 0)
-  discard pZip.mz_zip_reader_end()
-  dealloc(pZip)
+    if pZip.mz_zip_writer_add_file(f.extractFileName.cstring, f.cstring, comment, 0, cast[mz_uint](MZ_DEFAULT_COMPRESSION)) == 0:
+      raise newException(IOError, "cannot add to archive: " & f)
+  if pZip.mz_zip_writer_finalize_archive() == 0:
+    raise newException(IOError, "cannot write archive: " & filepath)
 
 proc unzipAndGetFiles*(src, dst: string): seq[string] =
   var pZip: ptr mz_zip_archive = cast[ptr mz_zip_archive](alloc0(sizeof(mz_zip_archive)))
-  discard pZip.mz_zip_reader_init_file(src.cstring, 0)
+  defer: dealloc(pZip)
+  if pZip.mz_zip_reader_init_file(src.cstring, 0) == 0:
+    raise newException(IOError, "cannot open archive: " & src)
+  defer: discard pZip.mz_zip_reader_end()
+  let root = dst.absolutePath().normalizedPath()
   let total = pZip.mz_zip_reader_get_num_files()
   if total == 0:
     return
   for i in 0..total-1:
-    let isDir = pZip.mz_zip_reader_is_file_a_directory(i)
-    if isDir == 0:
-      # Extract file
-      let size = pZip.mz_zip_reader_get_filename(i, nil, 0)
-      var filename: cstring = cast[cstring](alloc(size))
-      discard pZip.mz_zip_reader_get_filename(i, filename, size)
-      result.add($filename)
-      let dest = dst / $filename
+    let size = pZip.mz_zip_reader_get_filename(i, nil, 0)
+    var buffer = newString(size)
+    discard pZip.mz_zip_reader_get_filename(i, buffer.cstring, size)
+    let filename = $(buffer.cstring)
+    let dest = dst / filename
+    # (never write outside of the destination, whatever the archive says)
+    if not dest.absolutePath().normalizedPath().isInside(root):
+      raise newException(IOError, "unsafe path in archive: " & filename)
+    if pZip.mz_zip_reader_is_file_a_directory(i) == 0:
+      result.add(filename)
       dest.parentDir.createDir()
-      dest.writeFile("")
-      discard pZip.mz_zip_reader_extract_to_file(i, cstring(dest), 0)
-  discard pZip.mz_zip_reader_end()
-  dealloc(pZip)
+      if pZip.mz_zip_reader_extract_to_file(i, cstring(dest), 0) == 0:
+        raise newException(IOError, "cannot extract from archive: " & filename)
+
+proc unzip*(src, dst: string) =
+  discard unzipAndGetFiles(src, dst)
 
 type Zip* = object
   c : mz_zip_archive

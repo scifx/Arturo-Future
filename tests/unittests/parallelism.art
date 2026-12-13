@@ -6,7 +6,7 @@
 ;   cancel / finished? / failed?,
 ;   error propagation as :error,
 ;   :event + on / emit / off / on.once + task callbacks,
-;   fan-out iterators: map.async, loop.async, map.parallel,
+;   fan-out iterators: map.parallel, loop.parallel,
 ;   every?.parallel, some?.parallel, select.parallel.
 
 topic: $[topic :string] -> print ~"\n>> |topic|"
@@ -141,6 +141,14 @@ do [
 ]
 
 
+topic "wait - :block without .all, .first or .any"
+do [
+
+    ensure -> throws? [wait [1 2]]
+    passed
+
+]
+
 topic "cancel"
 do [
 
@@ -148,6 +156,24 @@ do [
     cancel t
     ensure -> null = wait t
     ensure -> not? failed? t
+    passed
+
+]
+
+
+topic "cancel — execute.async: the command itself, not just its shell"
+do [
+
+    ; (on Windows, there is no shell in between)
+    marker: path\temp ++ "arturo-cancelled.txt"
+    if exists? marker -> delete marker
+    if sys\os <> 'windows [
+        t: execute.async ~{(sleep 1; echo "still here" > "|marker|"); true}
+        pause 300
+        cancel t
+        pause 1200
+    ]
+    ensure -> not? exists? marker
     passed
 
 ]
@@ -162,6 +188,19 @@ do [
     ensure -> 99 = wait t
     passed
 
+]
+
+
+topic "execute.async — drains large output before exit"
+do [
+    child: execute.async.code.args: [
+        "-e"
+        {prints repeat "x" 1048576 prints "tail"}
+    ] ~{"|sys\binary|"}
+    captured: wait child
+    ensure -> captured\code = 0
+    ensure -> captured\output = (repeat "x" 1048576) ++ "tail"
+    passed
 ]
 
 
@@ -192,10 +231,10 @@ do [
 ]
 
 
-topic "map.async — fan-out parallel map"
+topic "map.parallel — fan-out parallel map"
 do [
 
-    ensure -> [1 4 9 16 25] = map.async 1..5 'x [x * x]
+    ensure -> [1 4 9 16 25] = map.parallel 1..5 'x [x * x]
     drain
     passed
 
@@ -232,11 +271,11 @@ do [
 ]
 
 
-topic "loop.async — fan-out side-effect loop"
+topic "loop.parallel — fan-out side-effect loop"
 do [
 
     acc: []
-    loop.async 1..4 'x [ 'acc ++ x * x ]
+    loop.parallel 1..4 'x [ 'acc ++ x * x ]
     drain
     ensure -> [1 4 9 16] = sort acc
     passed
@@ -496,9 +535,42 @@ do [
         unplug client
     ]
     pause 50
-    c: connect.to: "127.0.0.1" 19500
+    c: plug.to: "127.0.0.1" 19500
     send c "hello "
     ensure -> "hello back" = receive c
+    unplug c
+    wait s
+    unplug srv
+    passed
+
+]
+
+
+topic "socket — send any type of value"
+do [
+
+    srv: listen 19507
+    values: @[
+        123  neg 1.5  'c'  null
+        [1 "a"]
+        #[name: "John" quote: {say "hi"} lines: "one\ntwo"]
+    ]
+    s: do.async [
+        client: accept srv
+        send client 123
+        loop values 'v -> send client v
+        send client to :binary [65 66]
+        send.chunk client to :binary [67 68]
+        send client ""
+        unplug client
+    ]
+    pause 50
+    c: plug.to: "127.0.0.1" 19507
+    ensure -> "123" = receive c
+    loop values 'v ->
+        ensure -> v = do receive c
+    ensure -> "AB" = receive c
+    ensure -> "CD" = receive c
     unplug c
     wait s
     unplug srv
@@ -517,7 +589,7 @@ do [
         unplug client
     ]
     pause 50
-    c: connect.to: "127.0.0.1" 19501
+    c: plug.to: "127.0.0.1" 19501
     t: receive.async c
     r: wait.timeout: 100 t
     ensure -> :error = type r
@@ -646,7 +718,7 @@ do [
 ]
 
 
-topic "socket — connect.async parallel fan-out"
+topic "socket — plug.async parallel fan-out"
 do [
 
     servers: map [19502 19503 19504] 'p [
@@ -659,7 +731,7 @@ do [
         ]
     ]
     pause 50
-    tasks: map [19502 19503 19504] 'p -> connect.async.to: "127.0.0.1" p
+    tasks: map [19502 19503 19504] 'p -> plug.async.to: "127.0.0.1" p
     socks: wait.all tasks
     ensure -> 3 = size socks
     loop socks 's [
@@ -667,6 +739,134 @@ do [
         unplug s
     ]
     wait.all servers
+    passed
+
+]
+
+
+topic "fibers — interleaved writes to the same symbols"
+do [
+
+    x: 1
+    y: 2
+    work: function [tag n][
+        x: tag
+        y: 0
+        loop 1..n 'i [
+            y: y + i
+            pause 5
+            inner: function [q][
+                x: x ++ "!"
+                pause 3
+                y + q
+            ]
+            y: inner 0
+            pause 2
+            x: x ++ "."
+        ]
+        @[x y]
+    ]
+
+    ts: map ["a" "b" "c"] 't [do.async [work t 4]]
+    ensure -> ["a...." 10] = wait ts\0
+    ensure -> ["b...." 10] = wait ts\1
+    ensure -> ["c...." 10] = wait ts\2
+    passed
+
+    ; nothing leaked back, from any of them
+    ensure -> [1 2] = @[x y]
+    ensure -> not? set? 'inner
+    ensure -> not? set? 'i
+    passed
+
+    ; recursion, yielding at every level
+    down: function [n][
+        if n = 0 -> return 0
+        loc: n
+        pause 1
+        rest: down n - 1
+        loc + rest
+    ]
+    ts: map 1..4 'k [do.async [down k * 3]]
+    ensure -> [6 21 45 78] = map ts 't -> wait t
+    ensure -> not? set? 'loc
+    passed
+
+]
+
+
+topic "fibers — lots of them, one after the other"
+do [
+
+    ; whatever a fiber leaves behind doesn't reach the next ones
+    ensure -> (@1..3000) = map.parallel 1..3000 'x [1 2 "junk" [a b] x]
+    passed
+
+    ; values made in a fiber outlive it
+    r: map.parallel 1..500 'x [#[n: x, l: @[x x]]]
+    ensure -> 500 = last map r 'd -> d\n
+    ensure -> 250500 = sum map r 'd -> sum d\l
+    passed
+
+    ; again & again
+    total: 0
+    loop 1..20 'k [
+        total: total + sum map.parallel 1..200 'x [x + k]
+    ]
+    ensure -> 444000 = total
+    passed
+
+    ; nested, with failures in-between
+    r: map.parallel 1..20 'x [sum map.parallel 1..50 'y [x * y]]
+    ensure -> 267750 = sum r
+    r: map.parallel 1..300 'x [if 0 = x % 7 -> throw "boom" x]
+    ensure -> 42 = size select r => error?
+    ensure -> (@1..300) = map.parallel 1..300 'x -> x
+    passed
+
+]
+
+
+topic "fibers — lots of them, all suspended at once"
+do [
+
+    ensure -> (@1..300) = map.parallel 1..300 'x [pause 1 x]
+    ensure -> (@1..500) = map.parallel:7 1..500 'x [pause 1 x]
+    passed
+
+    ; finished ones can still be cancelled
+    t: do.async [41 + 1]
+    ensure -> 42 = wait t
+    cancel t
+    ensure -> 42 = wait t
+    loop 1..3 'k -> ensure -> some?.parallel 1..300 'x [pause 1 x = 10]
+    passed
+
+]
+
+
+topic "fibers — recursion"
+do [
+
+    depth: function [n][if n = 0 -> return 0  1 + depth n - 1]
+
+    ; deep enough
+    ensure -> [500 500] = map.parallel 1..2 'x [depth 500]
+    passed
+
+    ; a runaway one is an :error - for that task only
+    r: map.parallel [10 100000000 20] 'x [depth x]
+    ensure -> 10 = r\0
+    ensure -> error? r\1
+    ensure -> 20 = r\2
+    ensure -> error? wait do.async [depth 100000000]
+    passed
+
+    ; that can be caught, in there
+    ensure -> :error = wait do.async [
+        caught: try [depth 100000000]
+        type caught
+    ]
     passed
 
 ]

@@ -15,13 +15,11 @@
 import lenientops, macros, math, strutils, tables
 
 when defined(WEB):
-    import std/jsbigints
-
-when defined(GMP):
+    import helpers/jsbignums
+else:
     import helpers/bignums as BignumsHelper
 
-import helpers/datearithmetic
-import helpers/intrinsics
+import helpers/[dates, intrinsics]
 
 import vm/[globals, errors, stack]
 
@@ -31,13 +29,6 @@ import vm/values/value
 import vm/values/printable
 
 import vm/values/custom/[vbinary, vcolor, vcomplex, vlogical, vquantity, vrange, vrational, vversion]
-
-#=======================================
-# Constants
-#=======================================
-
-const
-    BignumSupport = defined(GMP) or defined(WEB)
 
 #=======================================
 # Pragmas
@@ -67,11 +58,12 @@ macro generateOperationA*(name: static[string], op: untyped, inplaceOp: untyped)
 
     result = quote do:
         if xKind in {Literal,PathLiteral}: 
-            ensureInPlaceAny()
+            ensureInPlaceAny(checked=false)
             if normalIntegerOperation(inPlace=true):
                 `normalIntegerI`(InPlaced)
             else:
-                `inplaceOp`(InPlaced)
+                inPlaceDo(`inplaceOp`)
+            commitInPlaceAny()
         elif normalIntegerOperation():
             push(`normalInteger`(x.i))
         else:
@@ -85,11 +77,12 @@ macro generateOperationB*(name: static[string], op: untyped, inplaceOp: untyped)
 
     result = quote do:
         if xKind in {Literal,PathLiteral}: 
-            ensureInPlaceAny()
+            ensureInPlaceAny(checked=false)
             if normalIntegerOperation(inPlace=true):
                 `normalIntegerI`(InPlaced, y.i)
             else:
-                `inplaceOp`(InPlaced, y)
+                inPlaceDo(`inplaceOp`, y)
+            commitInPlaceAny()
         elif normalIntegerOperation():
             push(`normalInteger`(x.i, y.i))
         else:
@@ -99,61 +92,48 @@ macro generateOperationB*(name: static[string], op: untyped, inplaceOp: untyped)
 # Helpers
 #=======================================
 
-template toBig(v: untyped): untyped =
-    when defined(WEB):
-        big(v)
-    else:
-        v
+when not defined(WEB):
+    template toBig(v: untyped): untyped = v
 
 template toNewBig(v: untyped): untyped =
     when defined(WEB):
-        big(v)
+        toBig(v)
     else:
         newInt(v)
 
-template throwDivisionByZeroError(v: untyped): untyped =
-    when v is int:
-        Error_DivisionByZero(Dumper(newInteger(v)))
-    elif v is float:
-        Error_DivisionByZero(Dumper(newFloating(v)))
-    elif v is VRational:
-        Error_DivisionByZero(Dumper(newRational(v)))
-    elif v is VComplex:
-        Error_DivisionByZero(Dumper(newComplex(v)))
-    else:
-        when BignumSupport:
-            when not defined(WEB):
-                when v is Int:
-                    Error_DivisionByZero(Dumper(newInteger(v)))
-                else:
-                    Error_DivisionByZero(Dumper(v))
-            else:
-                when v is JsBigInt:
-                    Error_DivisionByZero(Dumper(newInteger(v)))
-                else:
-                    Error_DivisionByZero(Dumper(v))
-        else:
-            Error_DivisionByZero(Dumper(v))
+proc dividendOf[T](x: T): string {.noinline.} =
+    ## The value we tried to divide by zero,
+    ## for the error message
+    when T is Value: Dumper(x)
+    elif T is int: Dumper(newInteger(x))
+    elif T is float: Dumper(newFloating(x))
+    elif T is VRational: Dumper(newRational(x))
+    elif T is VComplex: Dumper(newComplex(x))
+    else: Dumper(newInteger(x))
 
-template notZero(v: untyped): untyped =
+template notZero(v: untyped, dividend: untyped): untyped =
     when v is VRational:
         if unlikely(isZero(v)):
-            throwDivisionByZeroError(v)
+            Error_DivisionByZero(dividendOf(dividend))
     elif v is VComplex:
         if unlikely(v.re==0 and v.im==0):
-            throwDivisionByZeroError(v)
+            Error_DivisionByZero(dividendOf(dividend))
     else:
         when defined(WEB):
             when v is JsBigInt:
                 if unlikely(v==big(0)):
-                    throwDivisionByZeroError(v)
+                    Error_DivisionByZero(dividendOf(dividend))
             else:
                 if unlikely(v==0):
-                    throwDivisionByZeroError(v)
+                    Error_DivisionByZero(dividendOf(dividend))
         else:
             if unlikely(v==0):
-                throwDivisionByZeroError(v)
+                Error_DivisionByZero(dividendOf(dividend))
     v
+
+template notZero(v: untyped): untyped =
+    ## (`x` being what we divide)
+    notZero(v, x)
 
 proc invalidOperation(op: string, x: Value, y: Value = nil): Value =
     if y.isNil:
@@ -188,7 +168,16 @@ template normalIntegerOperation*(inPlace=false): bool =
     ## Relies on ``ord(NormalInteger) == 0`` and on the fact that reading
     ## ``iKind`` of a non-Integer Value is harmless
     ## (similar to pattern used by ``getValuePair``)
-    when inPlace:
+    when defined(WEB):
+        # JS backend trips the case-object guard if we read `iKind`
+        # on a non-Integer value, so short-circuit on `kind` first.
+        let xv {.cursor.} = (when inPlace: InPlaced else: x)
+        when declared(y):
+            likely(xKind == Integer and yKind == Integer and
+                   xv.iKind == NormalInteger and y.iKind == NormalInteger)
+        else:
+            likely(xKind == Integer and xv.iKind == NormalInteger)
+    elif inPlace:
         when declared(y):
             likely(((ord(xKind) xor ord(Integer)) or
                     (ord(yKind) xor ord(Integer)) or
@@ -210,174 +199,170 @@ template normalIntegerAdd*(x, y: int): untyped =
     ## and return result
     var res: int
     if unlikely(addIntWithOverflow(x, y, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) + toBig(y))
-        else:
-            Error_IntegerOperationOverflow("add", Dumper(newInteger(x)), Dumper(newInteger(y)))
-            VNULL
+        newInteger(toNewBig(x) + toBig(y))
     else:
         newInteger(res)
 
 template normalIntegerAddI*(x: var Value, y: int): untyped =
     ## add two normal Integer values, checking for overflow
     ## and set result in-place
-    if unlikely(addIntWithOverflowI(x.i, y, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) + toBig(y))
-        else:
-            Error_IntegerOperationOverflow("add", Dumper(x), Dumper(newInteger(y)))
+    var inPlaceRes: int
+    if unlikely(addIntWithOverflow(x.i, y, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) + toBig(y))
+    else:
+        x.i = inPlaceRes
 
 template normalIntegerInc*(x: int): untyped =
     ## increment a normal Integer value by 1, checking for overflow
     ## and return result
     var res: int
     if unlikely(addIntWithOverflow(x, 1, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) + toBig(1))
-        else:
-            Error_IntegerSingleOperationOverflow("inc", Dumper(newInteger(x)))
-            VNULL
+        newInteger(toNewBig(x) + toBig(1))
     else:
         newInteger(res)
 
 template normalIntegerIncI*(x: var Value): untyped =
     ## increment a normal Integer value by 1, checking for overflow
     ## and set result in-place
-    if unlikely(addIntWithOverflowI(x.i, 1, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) + toBig(1))
-        else:
-            Error_IntegerSingleOperationOverflow("inc", Dumper(x))
+    var inPlaceRes: int
+    if unlikely(addIntWithOverflow(x.i, 1, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) + toBig(1))
+    else:
+        x.i = inPlaceRes
 
 template normalIntegerSub*(x, y: int): untyped =
     ## subtract two normal Integer values, checking for overflow
     ## and return result
     var res: int
     if unlikely(subIntWithOverflow(x, y, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) - toBig(y))
-        else:
-            Error_IntegerOperationOverflow("sub", Dumper(newInteger(x)), Dumper(newInteger(y)))
-            VNULL
+        newInteger(toNewBig(x) - toBig(y))
     else:
         newInteger(res)
 
 template normalIntegerSubI*(x: var Value, y: int): untyped =
     ## subtract two normal Integer values, checking for overflow
     ## and set result in-place
-    if unlikely(subIntWithOverflowI(x.i, y, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) - toBig(y))
-        else:
-            Error_IntegerOperationOverflow("sub", Dumper(x), Dumper(newInteger(y)))
+    var inPlaceRes: int
+    if unlikely(subIntWithOverflow(x.i, y, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) - toBig(y))
+    else:
+        x.i = inPlaceRes
 
 template normalIntegerDec*(x: int): untyped =
     ## decrement a normal Integer value by 1, checking for overflow
     ## and return result
     var res: int
     if unlikely(subIntWithOverflow(x, 1, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) - toBig(1))
-        else:
-            Error_IntegerSingleOperationOverflow("dec", Dumper(newInteger(x)))
-            VNULL
+        newInteger(toNewBig(x) - toBig(1))
     else:
         newInteger(res)
 
 template normalIntegerDecI*(x: var Value): untyped =
     ## decrement a normal Integer value by 1, checking for overflow
     ## and set result in-place
-    if unlikely(subIntWithOverflowI(x.i, 1, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) - toBig(1))
-        else:
-            Error_IntegerSingleOperationOverflow("dec", Dumper(x))
+    var inPlaceRes: int
+    if unlikely(subIntWithOverflow(x.i, 1, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) - toBig(1))
+    else:
+        x.i = inPlaceRes
 
 template normalIntegerMul*(x, y: int): untyped =
     ## multiply two normal Integer values, checking for overflow
     ## and return result
     var res: int
     if unlikely(mulIntWithOverflow(x, y, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) * toBig(y))
-        else:
-            Error_IntegerOperationOverflow("mul", Dumper(newInteger(x)), Dumper(newInteger(y)))
-            VNULL
+        newInteger(toNewBig(x) * toBig(y))
     else:
         newInteger(res)
 
 template normalIntegerMulI*(x: var Value, y: int): untyped =
     ## multiply two normal Integer values, checking for overflow
     ## and set result in-place
-    if unlikely(mulIntWithOverflowI(x.i, y, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) * toBig(y))
-        else:
-            Error_IntegerOperationOverflow("mul", Dumper(x), Dumper(newInteger(y)))
+    var inPlaceRes: int
+    if unlikely(mulIntWithOverflow(x.i, y, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) * toBig(y))
+    else:
+        x.i = inPlaceRes
 
 template normalIntegerNeg*(x: int): untyped =
     ## negate a normal Integer value, checking for overflow
     ## and return result
     var res: int
     if unlikely(mulIntWithOverflow(x, -1, res)):
-        when BignumSupport:
-            newInteger(toNewBig(x) * toBig(-1))
-        else:
-            Error_IntegerSingleOperationOverflow("neg", Dumper(newInteger(x)))
-            VNULL
+        newInteger(toNewBig(x) * toBig(-1))
     else:
         newInteger(res)
 
 template normalIntegerNegI*(x: var Value): untyped =
     ## negate a normal Integer value, checking for overflow
     ## and set result in-place
-    if unlikely(mulIntWithOverflowI(x.i, -1, x.i)):
-        when BignumSupport:
-            x = newInteger(toNewBig(x.i) + toBig(-1))
-        else:
-            Error_IntegerSingleOperationOverflow("neg", Dumper(x))
+    var inPlaceRes: int
+    if unlikely(mulIntWithOverflow(x.i, -1, inPlaceRes)):
+        x = newInteger(toNewBig(x.i) * toBig(-1))
+    else:
+        x.i = inPlaceRes
+
+proc normalIntegerDivEdge(x, y: int): Value {.noinline.} =
+    ## divide by 0 or -1 (the latter overflows,
+    ## if it's the smallest Integer)
+    if y == -1: normalIntegerNeg(x)
+    else: newInteger(x div notZero(y))
+
+proc normalIntegerModEdge(x, y: int): Value {.noinline.} =
+    ## modulo by 0 or -1 (the latter overflows,
+    ## if it's the smallest Integer)
+    if y == -1: newInteger(0)
+    else: newInteger(x mod notZero(y))
 
 template normalIntegerDiv*(x, y: int): untyped =
     ## divide (integer division) two normal Integer values, checking for DivisionByZero
     ## and return result
-    newInteger(x div notZero(y))
+    if unlikely(y in -1..0): normalIntegerDivEdge(x, y)
+    else: newInteger(x div y)
 
 template normalIntegerDivI*(x: var Value, y: int): untyped =
     ## divide (integer division) two normal Integer values, checking for DivisionByZero
     ## and set result in-place
-    x = newInteger(x.i div notZero(y))
+    if unlikely(y in -1..0): x = normalIntegerDivEdge(x.i, y)
+    else: x = newInteger(x.i div y)
 
 template normalIntegerFDiv*(x, y: int): untyped =
     ## divide (floating-point division) two normal Integer values, checking for DivisionByZero
     ## and return result
-    newFloating(x / notZero(y))
+    newFloating(x / notZero(y, x))
 
 template normalIntegerFDivI*(x: var Value, y: int): untyped =
     ## divide (floating-point division) two normal Integer values, checking for DivisionByZero
     ## and set result in-place
-    x = newFloating(x.i / notZero(y))
+    x = newFloating(x.i / notZero(y, x))
 
 template normalIntegerMod*(x, y: int): untyped =
     ## modulo two normal Integer values, checking for DivisionByZero
     ## and return result
-    newInteger(x mod notZero(y))
+    if unlikely(y in -1..0): normalIntegerModEdge(x, y)
+    else: newInteger(x mod y)
 
 template normalIntegerModI*(x: var Value, y: int): untyped =
     ## divide (floating-point division) two normal Integer values, checking for DivisionByZero
     ## and set result in-place
-    x = newInteger(x.i mod notZero(y))
+    if unlikely(y in -1..0): x = normalIntegerModEdge(x.i, y)
+    else: x = newInteger(x.i mod y)
 
 template normalIntegerDivMod*(x, y: int): untyped =
     ## divide+modulo (integer division) two normal Integer values, checking for DivisionByZero
     ## and return result
-    let (quotient, remainder) = math.divmod(x, notZero(y))
-    newBlock(@[newInteger(quotient), newInteger(remainder)])
+    if unlikely(y == -1): newBlock(@[normalIntegerNeg(x), newInteger(0)])
+    else:
+        let (quotient, remainder) = math.divmod(x, notZero(y, x))
+        newBlock(@[newInteger(quotient), newInteger(remainder)])
 
 template normalIntegerDivModI*(x: var Value, y: int): untyped =
     ## divide+modulo (integer division) two normal Integer values, checking for DivisionByZero
     ## and set result in-place
-    let (quotient, remainder) = math.divmod(x.i, notZero(y))
-    x = newBlock(@[newInteger(quotient), newInteger(remainder)])
+    if unlikely(y == -1): x = newBlock(@[normalIntegerNeg(x.i), newInteger(0)])
+    else:
+        let (quotient, remainder) = math.divmod(x.i, notZero(y, x))
+        x = newBlock(@[newInteger(quotient), newInteger(remainder)])
 
 template normalIntegerPow*(x, y: int): untyped =
     ## get the power of two normal Integer values, checking for overflow
@@ -385,13 +370,10 @@ template normalIntegerPow*(x, y: int): untyped =
     if likely(y >= 0):
         var res: int
         if unlikely(powIntWithOverflow(x, y, res)):
-            when defined(GMP):
+            when not defined(WEB):
                 newInteger(pow(x, culong(y)))
-            elif defined(WEB):
-                newInteger(big(x) ** big(y))
             else:
-                Error_IntegerOperationOverflow("pow", Dumper(newInteger(x)), Dumper(newInteger(y)))
-                VNULL
+                newInteger(big(x) ** big(y))
         else:
             newInteger(res)
     else:
@@ -401,79 +383,118 @@ template normalIntegerPowI*(x: var Value, y: int): untyped =
     ## get the power of two normal Integer values, checking for overflow
     ## and set result in-place
     if likely(y >= 0):
-        if unlikely(powIntWithOverflowI(x.i, y, x.i)):
-            when defined(GMP):
+        var inPlaceRes: int
+        if unlikely(powIntWithOverflow(x.i, y, inPlaceRes)):
+            when not defined(WEB):
                 x = newInteger(pow(x.i, culong(y)))
-            elif defined(WEB):
-                x = newInteger(big(x.i) ** big(y))  
             else:
-                Error_IntegerOperationOverflow("pow", Dumper(x), Dumper(newInteger(y)))
+                x = newInteger(big(x.i) ** big(y))  
+        else:
+            x.i = inPlaceRes
     else:
         x = newFloating(pow(float(x.i), float(y)))
 
 template normalIntegerAnd*(x, y: int): untyped =
     ## bitwise AND two normal Integer values
     ## and return result
-    newInteger(x and y)
+    when defined(WEB):
+        newInteger(bitAnd(x, y))
+    else:
+        newInteger(x and y)
 
 template normalIntegerAndI*(x: var Value, y: int): untyped =
     ## bitwise AND two normal Integer values
     ## and set result in-place
-    x.i = x.i and y
+    when defined(WEB):
+        x.i = getSignedInt(bitAnd(x.i, y))
+    else:
+        x.i = x.i and y
 
 template normalIntegerOr*(x, y: int): untyped =
     ## bitwise OR two normal Integer values
     ## and return result
-    newInteger(x or y)
+    when defined(WEB):
+        newInteger(bitOr(x, y))
+    else:
+        newInteger(x or y)
 
 template normalIntegerOrI*(x: var Value, y: int): untyped =
     ## bitwise OR two normal Integer values
     ## and set result in-place
-    x.i = x.i or y
+    when defined(WEB):
+        x.i = getSignedInt(bitOr(x.i, y))
+    else:
+        x.i = x.i or y
 
 template normalIntegerXor*(x, y: int): untyped =
     ## bitwise XOR two normal Integer values
     ## and return result
-    newInteger(x xor y)
+    when defined(WEB):
+        newInteger(bitXor(x, y))
+    else:
+        newInteger(x xor y)
 
 template normalIntegerXorI*(x: var Value, y: int): untyped =
     ## bitwise XOR two normal Integer values
     ## and set result in-place
-    x.i = x.i xor y
+    when defined(WEB):
+        x.i = getSignedInt(bitXor(x.i, y))
+    else:
+        x.i = x.i xor y
 
 template normalIntegerNot*(x: int): untyped =
     ## bitwise NOT of a normal Integer value
     ## and return result
-    newInteger(not x)
+    when defined(WEB):
+        newInteger(bitNot(x))
+    else:
+        newInteger(not x)
 
 template normalIntegerNotI*(x: var Value): untyped =
     ## bitwise NOT of a normal Integer value
     ## and set result in-place
-    x.i = not x.i
+    when defined(WEB):
+        x.i = getSignedInt(bitNot(x.i))
+    else:
+        x.i = not x.i
 
 template normalIntegerShl*(x, y: int): untyped =
     ## bitwise shift-left two normal Integer values
     ## and return result
-    newInteger(x shl y)
+    when defined(WEB):
+        newInteger(bitShl(x, y))
+    else:
+        newInteger(x shl y)
 
 template normalIntegerShlI*(x: var Value, y: int): untyped =
     ## bitwise shift-left two normal Integer values
     ## and set result in-place
-    x.i = x.i shl y
+    when defined(WEB):
+        x = newInteger(bitShl(x.i, y))
+    else:
+        x.i = x.i shl y
 
 template normalIntegerShr*(x, y: int): untyped =
     ## bitwise shift-right two normal Integer values
     ## and return result
-    newInteger(x shr y)
+    when defined(WEB):
+        newInteger(bitShr(x, y))
+    else:
+        newInteger(x shr y)
 
 template normalIntegerShrI*(x: var Value, y: int): untyped =
     ## bitwise shift-right two normal Integer values
     ## and set result in-place
-    x.i = x.i shr y
+    when defined(WEB):
+        x.i = getSignedInt(bitShr(x.i, y))
+    else:
+        x.i = x.i shr y
 
 template arithmeticFastpathA*(slowOp, intFastFn: untyped): untyped =
     ## inline fast-path for unary arithmetic ops on a NormalInteger operand -
     ## on any other operand kind, it defaults to the normal ``slowOp``.
+    if unlikely(SP < 1):
+        Error_NotEnoughArguments(toLowerAscii(astToStr(slowOp)[2..^1]), SP, 1)
     let xv {.cursor.} = stack.sTop()
     when defined(WEB):
         # JS backend trips the case-object guard if we pre-fetch `iKind`
@@ -493,6 +514,8 @@ template arithmeticFastpathA*(slowOp, intFastFn: untyped): untyped =
 template arithmeticFastpathB*(slowOp, intFastFn: untyped): untyped =
     ## inline fast-path for binary arithmetic ops on two NormalInteger operands -
     ## on any other operand kind, it defaults to the normal ``slowOp``
+    if unlikely(SP < 2):
+        Error_NotEnoughArguments(toLowerAscii(astToStr(slowOp)[2..^1]), SP, 2)
     let xv {.cursor.} = stack.peek(0)
     let yv {.cursor.} = stack.peek(1)
     when defined(WEB):
@@ -535,32 +558,17 @@ template objectOperationOrNothing*(operation: string, mgkMeth: MagicMethod, onep
 # Date helpers
 #=======================================
 
-template ensureTimeQuantity(dateV: Value, quantV: Value, operation: string): untyped =
-    ## a date may only be shifted by a *duration*, not by e.g. 3 meters
-    if unlikely(not isTimeQuantity(quantV.q)):
-        Error_IncompatibleQuantityOperation(
-            operation,
-            Dumper(dateV), Dumper(quantV),
-            "date", getProperty(quantV.q)
-        )
-
-proc dateSubDate(x: Value, y: Value): Value =
-    ## the real elapsed time between two dates, as a `:quantity` in seconds
-    newQuantity(newRational(dateDifference(x.eobj[], y.eobj[])), "s")
-
-proc dateAddQuantity(x: Value, y: Value): Value =
-    ## shift a date forwards by a duration
-    ensureTimeQuantity(x, y, "add")
-    newDate(shiftDate(x.eobj[], y.q))
-
-proc dateSubQuantity(x: Value, y: Value): Value =
-    ## shift a date backwards by a duration
-    ensureTimeQuantity(x, y, "sub")
-    newDate(shiftDate(x.eobj[], y.q, negative=true))
 
 #=======================================
 # Overloads
 #=======================================
+
+when not defined(WEB):
+    proc pointerOffset(x: Value, offset: int): Value {.inline.} =
+        ## a new :pointer, `offset` bytes away from the given one
+        ## (it keeps the original memory alive, if it was ours)
+        let remaining = if x.pt.size > 0: max(x.pt.size - offset, 0) else: 0
+        newPointer(cast[pointer](cast[int](x.pt.address) + offset), remaining, x.pt.owner)
 
 proc `+`*(x: Value, y: Value): Value =
     ## add given values and return the result
@@ -568,23 +576,23 @@ proc `+`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerAdd(x.i, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: return newInteger(toBig(x.i) + y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: return newInteger(x.bi + toBig(y.i)))
-        of BigInteger || BigInteger     :   (when BignumSupport: return newInteger(x.bi + y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) + y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi + toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi + y.bi)
         of Integer    || Floating       :   return newFloating(x.i + y.f)
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(x.bi + y.f))
+        of BigInteger || Floating       :   return newFloating(x.bi + y.f)
         of Integer    || Rational       :   return newRational(x.i + y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(x.bi + y.rat))
+        of BigInteger || Rational       :   return newRational(x.bi + y.rat)
         of Integer    || Complex        :   return newComplex(float(x.i) + y.z)
 
         of Floating   || Integer        :   return newFloating(x.f + float(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(x.f + y.bi))
+        of Floating   || BigInteger     :   return newFloating(x.f + y.bi)
         of Floating   || Floating       :   return newFloating(x.f + y.f)
         of Floating   || Rational       :   return newRational(toRational(x.f) + y.rat)
         of Floating   || Complex        :   return newComplex(x.f + y.z)
 
         of Rational   || Integer        :   return newRational(x.rat + y.i)
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat + y.bi))
+        of Rational   || BigInteger     :   return newRational(x.rat + y.bi)
         of Rational   || Floating       :   return newRational(x.rat + toRational(y.f))
         of Rational   || Rational       :   return newRational(x.rat + y.rat)
 
@@ -595,13 +603,13 @@ proc `+`*(x: Value, y: Value): Value =
         
         of Color      || Color          :   return newColor(x.l + y.l)
         of Quantity   || Integer        :   return newQuantity(x.q + y.i)
-        of Quantity   || BigInteger     :   (when defined(GMP): return newQuantity(x.q + y.bi))
+        of Quantity   || BigInteger     :   return newQuantity(x.q + y.bi)
         of Quantity   || Floating       :   return newQuantity(x.q + y.f)
         of Quantity   || Rational       :   return newQuantity(x.q + y.rat)
         of Quantity   || Quantity       :   return newQuantity(x.q + y.q)
-
-        of Date       || Quantity       :   return dateAddQuantity(x, y)
-        of Quantity   || Date           :   return dateAddQuantity(y, x)
+        of Quantity   || Date           :   return dateShift(y, x, "add", 1)
+        of Date       || Quantity       :   return dateShift(x, y, "add", 1)
+        of Pointer    || Integer        :   (when not defined(WEB): return pointerOffset(x, y.i))
         else:
             objectOperationOrNothing("add", AddM)
 
@@ -611,26 +619,37 @@ proc `+=`*(x: var Value, y: Value) =
     ## 
     ## **Hint:** In-place, mutating operation
 
+    when defined(NANBOX):
+        # both held inline: two 48-bit Integers can't overflow (a result
+        # that doesn't fit inline goes to the heap, as with the setter
+        # below), and two Floatings are just that - skipping the dispatch
+        if isInlineInteger(x) and isInlineInteger(y):
+            x.i = x.i + y.i
+            return
+        if isInlineFloating(x) and isInlineFloating(y):
+            x.f = x.f + y.f
+            return
+
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerAddI(x, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: x = newInteger(toBig(x.i) + y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: x.bi += toBig(y.i))
-        of BigInteger || BigInteger     :   (when BignumSupport: x.bi += y.bi)
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) + y.bi)
+        of BigInteger || Integer        :   x.bi += toBig(y.i)
+        of BigInteger || BigInteger     :   x.bi += y.bi
         of Integer    || Floating       :   x = newFloating(x.i + y.f)
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(x.bi + y.f))
+        of BigInteger || Floating       :   x = newFloating(x.bi + y.f)
         of Integer    || Rational       :   x = newRational(x.i + y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(x.bi + y.rat))
+        of BigInteger || Rational       :   x = newRational(x.bi + y.rat)
         of Integer    || Complex        :   x = newComplex(float(x.i) + y.z)
 
-        of Floating   || Integer        :   x.f += float(y.i)
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(x.f + y.bi))
-        of Floating   || Floating       :   x.f += y.f
+        of Floating   || Integer        :   x.f = x.f + (float(y.i))
+        of Floating   || BigInteger     :   x = newFloating(x.f + y.bi)
+        of Floating   || Floating       :   x.f = x.f + (y.f)
         of Floating   || Rational       :   x = newRational(toRational(x.f) + y.rat)
         of Floating   || Complex        :   x = newComplex(x.f + y.z)
 
         of Rational   || Integer        :   x.rat += y.i
-        of Rational   || BigInteger     :   (when defined(GMP): x.rat += y.bi)
+        of Rational   || BigInteger     :   x.rat += y.bi
         of Rational   || Floating       :   x.rat += toRational(y.f)
         of Rational   || Rational       :   x.rat += y.rat
 
@@ -641,10 +660,11 @@ proc `+=`*(x: var Value, y: Value) =
         
         of Color      || Color          :   x.l += y.l
         of Quantity   || Integer        :   x.q += y.i
-        of Quantity   || BigInteger     :   (when defined(GMP): x.q += y.bi)
+        of Quantity   || BigInteger     :   x.q += y.bi
         of Quantity   || Floating       :   x.q += y.f
         of Quantity   || Rational       :   x.q += y.rat
         of Quantity   || Quantity       :   x.q += y.q
+        of Date       || Quantity       :   x = dateShift(x, y, "add", 1)
         else:
             objectOperationOrNothing("add", AddM, inplace=true)
 
@@ -654,11 +674,12 @@ proc inc*(x: Value): Value =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: return normalIntegerInc(x.i)
-            else: (when BignumSupport: return newInteger(x.bi+toBig(1)))
+            else: return newInteger(x.bi+toBig(1))
         of Floating: return newFloating(x.f+1.0)
         of Rational: return newRational(x.rat+1)
         of Complex: return newComplex(x.z+1.0)
         of Quantity: return newQuantity(x.q + 1)
+        of Pointer: (when not defined(WEB): return pointerOffset(x, 1))
         else:
             objectOperationOrNothing("inc", IncM, oneparam=true)
 
@@ -671,8 +692,8 @@ proc incI*(x: var Value) =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: normalIntegerIncI(x)
-            else: (when BignumSupport: inc(x.bi, 1))
-        of Floating: x.f += 1.0
+            else: inc(x.bi, 1)
+        of Floating: x.f = x.f + (1.0)
         of Rational: x.rat += 1
         of Complex: x.z = x.z + 1.0
         of Quantity: x.q += 1
@@ -685,23 +706,23 @@ proc `-`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerSub(x.i, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: return newInteger(toBig(x.i) - y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: return newInteger(x.bi - toBig(y.i)))
-        of BigInteger || BigInteger     :   (when BignumSupport: return newInteger(x.bi - y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) - y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi - toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi - y.bi)
         of Integer    || Floating       :   return newFloating(x.i - y.f)
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(x.bi - y.f))
+        of BigInteger || Floating       :   return newFloating(x.bi - y.f)
         of Integer    || Rational       :   return newRational(x.i - y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(x.bi - y.rat))
+        of BigInteger || Rational       :   return newRational(x.bi - y.rat)
         of Integer    || Complex        :   return newComplex(float(x.i) - y.z)
 
         of Floating   || Integer        :   return newFloating(x.f - float(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(x.f - y.bi))
+        of Floating   || BigInteger     :   return newFloating(x.f - y.bi)
         of Floating   || Floating       :   return newFloating(x.f - y.f)
         of Floating   || Rational       :   return newRational(toRational(x.f) - y.rat)
         of Floating   || Complex        :   return newComplex(x.f - y.z)
 
         of Rational   || Integer        :   return newRational(x.rat - y.i)
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat - y.bi))
+        of Rational   || BigInteger     :   return newRational(x.rat - y.bi)
         of Rational   || Floating       :   return newRational(x.rat - toRational(y.f))
         of Rational   || Rational       :   return newRational(x.rat - y.rat)
 
@@ -712,13 +733,14 @@ proc `-`*(x: Value, y: Value): Value =
         
         of Color      || Color          :   return newColor(x.l - y.l)
         of Quantity   || Integer        :   return newQuantity(x.q - y.i)
-        of Quantity   || BigInteger     :   (when defined(GMP): return newQuantity(x.q - y.bi))
+        of Quantity   || BigInteger     :   return newQuantity(x.q - y.bi)
         of Quantity   || Floating       :   return newQuantity(x.q - y.f)
         of Quantity   || Rational       :   return newQuantity(x.q - y.rat)
         of Quantity   || Quantity       :   return newQuantity(x.q - y.q)
-
-        of Date       || Date           :   return dateSubDate(x, y)
-        of Date       || Quantity       :   return dateSubQuantity(x, y)
+        of Date       || Quantity       :   return dateShift(x, y, "sub", -1)
+        of Date       || Date           :   return dateDiff(x, y)
+        of Pointer    || Integer        :   (when not defined(WEB): return pointerOffset(x, -y.i))
+        of Pointer    || Pointer        :   (when not defined(WEB): return newInteger(cast[int](x.pt.address) - cast[int](y.pt.address)))
         else:
             objectOperationOrNothing("sub", SubM)
 
@@ -728,26 +750,37 @@ proc `-=`*(x: var Value, y: Value) =
     ## 
     ## **Hint:** In-place, mutating operation
 
+    when defined(NANBOX):
+        # both held inline: two 48-bit Integers can't overflow (a result
+        # that doesn't fit inline goes to the heap, as with the setter
+        # below), and two Floatings are just that - skipping the dispatch
+        if isInlineInteger(x) and isInlineInteger(y):
+            x.i = x.i - y.i
+            return
+        if isInlineFloating(x) and isInlineFloating(y):
+            x.f = x.f - y.f
+            return
+
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerSubI(x, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: x = newInteger(toBig(x.i) - y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: x.bi -= toBig(y.i))
-        of BigInteger || BigInteger     :   (when BignumSupport: x.bi -= y.bi)
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) - y.bi)
+        of BigInteger || Integer        :   x.bi -= toBig(y.i)
+        of BigInteger || BigInteger     :   x.bi -= y.bi
         of Integer    || Floating       :   x = newFloating(x.i - y.f)
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(x.bi - y.f))
+        of BigInteger || Floating       :   x = newFloating(x.bi - y.f)
         of Integer    || Rational       :   x = newRational(x.i - y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(x.bi - y.rat))
+        of BigInteger || Rational       :   x = newRational(x.bi - y.rat)
         of Integer    || Complex        :   x = newComplex(float(x.i) - y.z)
 
-        of Floating   || Integer        :   x.f -= float(y.i)
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(x.f - y.bi))
-        of Floating   || Floating       :   x.f -= y.f
+        of Floating   || Integer        :   x.f = x.f - (float(y.i))
+        of Floating   || BigInteger     :   x = newFloating(x.f - y.bi)
+        of Floating   || Floating       :   x.f = x.f - (y.f)
         of Floating   || Rational       :   x = newRational(toRational(x.f) - y.rat)
         of Floating   || Complex        :   x = newComplex(x.f - y.z)
 
         of Rational   || Integer        :   x.rat -= y.i
-        of Rational   || BigInteger     :   (when defined(GMP): x.rat -= y.bi)
+        of Rational   || BigInteger     :   x.rat -= y.bi
         of Rational   || Floating       :   x.rat -= toRational(y.f)
         of Rational   || Rational       :   x.rat -= y.rat
 
@@ -758,10 +791,12 @@ proc `-=`*(x: var Value, y: Value) =
         
         of Color      || Color          :   x.l -= y.l
         of Quantity   || Integer        :   x.q -= y.i
-        of Quantity   || BigInteger     :   (when defined(GMP): x.q -= y.bi)
+        of Quantity   || BigInteger     :   x.q -= y.bi
         of Quantity   || Floating       :   x.q -= y.f
         of Quantity   || Rational       :   x.q -= y.rat
         of Quantity   || Quantity       :   x.q -= y.q
+        of Date       || Quantity       :   x = dateShift(x, y, "sub", -1)
+        of Date       || Date           :   x = dateDiff(x, y)
         else:
             objectOperationOrNothing("sub", SubM, inplace=true)
 
@@ -771,11 +806,12 @@ proc dec*(x: Value): Value =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: return normalIntegerDec(x.i)
-            else: (when BignumSupport: return newInteger(x.bi-toBig(1)))
+            else: return newInteger(x.bi-toBig(1))
         of Floating: return newFloating(x.f-1.0)
         of Rational: return newRational(x.rat-1)
         of Complex: return newComplex(x.z-1.0)
         of Quantity: return newQuantity(x.q - 1)
+        of Pointer: (when not defined(WEB): return pointerOffset(x, -1))
         else:
             objectOperationOrNothing("dec", DecM, oneparam=true)
 
@@ -788,8 +824,8 @@ proc decI*(x: var Value) =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: normalIntegerDecI(x)
-            else: (when BignumSupport: dec(x.bi, 1))
-        of Floating: x.f -= 1.0
+            else: dec(x.bi, 1)
+        of Floating: x.f = x.f - (1.0)
         of Rational: x.rat -= 1
         of Complex: x.z = x.z - 1.0
         of Quantity: x.q -= 1
@@ -802,21 +838,21 @@ proc `*`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerMul(x.i, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: return newInteger(toBig(x.i) * y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: return newInteger(x.bi * toBig(y.i)))
-        of BigInteger || BigInteger     :   (when BignumSupport: return newInteger(x.bi * y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) * y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi * toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi * y.bi)
         of Integer    || Floating       :   return newFloating(x.i * y.f)
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(x.bi * y.f))
+        of BigInteger || Floating       :   return newFloating(x.bi * y.f)
         of Integer    || Rational       :   return newRational(x.i * y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(x.bi * y.rat))
+        of BigInteger || Rational       :   return newRational(x.bi * y.rat)
         of Integer    || Complex        :   return newComplex(float(x.i) * y.z)
         of Integer    || Quantity       :   return newQuantity(x.i * y.q)
-        of BigInteger || Quantity       :   (when defined(GMP): return newQuantity(x.bi * y.q))
+        of BigInteger || Quantity       :   return newQuantity(x.bi * y.q)
         of Integer    || Unit           :   return newQuantity(x, y.u)
-        of BigInteger || Unit           :   (when defined(GMP): return newQuantity(x, y.u))
+        of BigInteger || Unit           :   return newQuantity(x, y.u)
 
         of Floating   || Integer        :   return newFloating(x.f * float(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(x.f * y.bi))
+        of Floating   || BigInteger     :   return newFloating(x.f * y.bi)
         of Floating   || Floating       :   return newFloating(x.f * y.f)
         of Floating   || Rational       :   return newRational(toRational(x.f) * y.rat)
         of Floating   || Complex        :   return newComplex(x.f * y.z)
@@ -824,7 +860,7 @@ proc `*`*(x: Value, y: Value): Value =
         of Floating   || Unit           :   return newQuantity(x, y.u)
 
         of Rational   || Integer        :   return newRational(x.rat * y.i)
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat * y.bi))
+        of Rational   || BigInteger     :   return newRational(x.rat * y.bi)
         of Rational   || Floating       :   return newRational(x.rat * toRational(y.f))
         of Rational   || Rational       :   return newRational(x.rat * y.rat)
         of Rational   || Quantity       :   return newQuantity(x.rat * y.q)
@@ -836,13 +872,13 @@ proc `*`*(x: Value, y: Value): Value =
         of Complex    || Complex        :   return newComplex(x.z * y.z)
         
         of Quantity   || Integer        :   return newQuantity(x.q * y.i)
-        of Quantity   || BigInteger     :   (when defined(GMP): return newQuantity(x.q * y.bi))
+        of Quantity   || BigInteger     :   return newQuantity(x.q * y.bi)
         of Quantity   || Floating       :   return newQuantity(x.q * y.f)
         of Quantity   || Rational       :   return newQuantity(x.q * y.rat)
         of Quantity   || Quantity       :   return newQuantity(x.q * y.q)
 
         of Unit       || Integer        :   return newQuantity(y, x.u)
-        of Unit       || BigInteger     :   (when defined(GMP): return newQuantity(y, x.u))
+        of Unit       || BigInteger     :   return newQuantity(y, x.u)
         of Unit       || Floating       :   return newQuantity(y, x.u)
         of Unit       || Rational       :   return newQuantity(y, x.u)
         of Unit       || Quantity       :   return newQuantity(y, x.u)
@@ -860,29 +896,29 @@ proc `*=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerMulI(x, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: x = newInteger(toBig(x.i) * y.bi))
-        of BigInteger || Integer        :   (when BignumSupport: x.bi *= toBig(y.i))
-        of BigInteger || BigInteger     :   (when BignumSupport: x.bi *= y.bi)
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) * y.bi)
+        of BigInteger || Integer        :   x.bi *= toBig(y.i)
+        of BigInteger || BigInteger     :   x.bi *= y.bi
         of Integer    || Floating       :   x = newFloating(x.i * y.f)
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(x.bi * y.f))
+        of BigInteger || Floating       :   x = newFloating(x.bi * y.f)
         of Integer    || Rational       :   x = newRational(x.i * y.rat)
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(x.bi * y.rat))
+        of BigInteger || Rational       :   x = newRational(x.bi * y.rat)
         of Integer    || Complex        :   x = newComplex(float(x.i) * y.z)
         of Integer    || Quantity       :   x = newQuantity(x.i * y.q)
-        of BigInteger || Quantity       :   (when defined(GMP): x = newQuantity(x.bi * y.q))
+        of BigInteger || Quantity       :   x = newQuantity(x.bi * y.q)
         of Integer    || Unit           :   x = newQuantity(x, y.u)
-        of BigInteger || Unit           :   (when defined(GMP): x = newQuantity(x, y.u))
+        of BigInteger || Unit           :   x = newQuantity(x, y.u)
 
-        of Floating   || Integer        :   x.f *= float(y.i)
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(x.f * y.bi))
-        of Floating   || Floating       :   x.f *= y.f
+        of Floating   || Integer        :   x.f = x.f * (float(y.i))
+        of Floating   || BigInteger     :   x = newFloating(x.f * y.bi)
+        of Floating   || Floating       :   x.f = x.f * (y.f)
         of Floating   || Rational       :   x = newRational(toRational(x.f) * y.rat)
         of Floating   || Complex        :   x = newComplex(x.f * y.z)
         of Floating   || Quantity       :   x = newQuantity(x.f * y.q)
         of Floating   || Unit           :   x = newQuantity(x, y.u)
 
         of Rational   || Integer        :   x.rat *= y.i
-        of Rational   || BigInteger     :   (when defined(GMP): x.rat *= y.bi)
+        of Rational   || BigInteger     :   x.rat *= y.bi
         of Rational   || Floating       :   x.rat *= toRational(y.f)
         of Rational   || Rational       :   x.rat *= y.rat
         of Rational   || Quantity       :   x = newQuantity(x.rat * y.q)
@@ -894,13 +930,13 @@ proc `*=`*(x: var Value, y: Value) =
         of Complex    || Complex        :   x.z *= y.z
         
         of Quantity   || Integer        :   x.q *= y.i
-        of Quantity   || BigInteger     :   (when defined(GMP): x.q *= y.bi)
+        of Quantity   || BigInteger     :   x.q *= y.bi
         of Quantity   || Floating       :   x.q *= y.f
         of Quantity   || Rational       :   x.q *= y.rat
         of Quantity   || Quantity       :   x.q *= y.q
 
         of Unit       || Integer        :   x = newQuantity(y, x.u)
-        of Unit       || BigInteger     :   (when defined(GMP): x = newQuantity(y, x.u))
+        of Unit       || BigInteger     :   x = newQuantity(y, x.u)
         of Unit       || Floating       :   x = newQuantity(y, x.u)
         of Unit       || Rational       :   x = newQuantity(y, x.u)
         of Unit       || Quantity       :   x = newQuantity(y, x.u)
@@ -915,7 +951,7 @@ proc neg*(x: Value): Value =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: return normalIntegerNeg(x.i)
-            else: (when defined(GMP): return newInteger(neg(x.bi)))
+            else: return newInteger(neg(x.bi))
         of Floating: return newFloating(x.f*(-1.0))
         of Rational: return newRational(neg(x.rat))
         of Complex: return newComplex(x.z*(-1.0))
@@ -932,8 +968,8 @@ proc negI*(x: var Value) =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: normalIntegerNegI(x)
-            else: (when defined(GMP): negI(x.bi))
-        of Floating: x.f *= -1.0
+            else: negI(x.bi)
+        of Floating: x.f = x.f * (-1.0)
         of Rational: x.rat *= -1
         of Complex: x.z *= -1.0
         of Quantity: x.q *= -1
@@ -946,23 +982,23 @@ proc `/`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerDiv(x.i, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: return newInteger(toBig(x.i) div notZero(y.bi)))
-        of BigInteger || Integer        :   (when BignumSupport: return newInteger(x.bi div toBig(notZero(y.i))))
-        of BigInteger || BigInteger     :   (when BignumSupport: return newInteger(x.bi div notZero(y.bi)))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) div notZero(y.bi))
+        of BigInteger || Integer        :   return newInteger(x.bi div toBig(notZero(y.i)))
+        of BigInteger || BigInteger     :   return newInteger(x.bi div notZero(y.bi))
         of Integer    || Floating       :   return newFloating(x.i / notZero(y.f))
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(x.bi / notZero(y.f)))
-        of Integer    || Rational       :   return newInteger(toRational(x.i) div notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): return newInteger(toRational(x.bi) div notZero(y.rat)))
+        of BigInteger || Floating       :   return newFloating(x.bi / notZero(y.f))
+        of Integer    || Rational       :   return newRational(x.i / notZero(y.rat))
+        of BigInteger || Rational       :   return newRational(x.bi / notZero(y.rat))
         of Integer    || Complex        :   return newComplex(float(x.i) / notZero(y.z))
 
         of Floating   || Integer        :   return newFloating(x.f / float(notZero(y.i)))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(x.f / notZero(y.bi)))
+        of Floating   || BigInteger     :   return newFloating(x.f / notZero(y.bi))
         of Floating   || Floating       :   return newFloating(x.f / notZero(y.f))
-        of Floating   || Rational       :   return newInteger(toRational(x.f) div notZero(y.rat))
+        of Floating   || Rational       :   return newRational(toRational(x.f) / notZero(y.rat))
         of Floating   || Complex        :   return newComplex(x.f / notZero(y.z))
 
         of Rational   || Integer        :   return newRational(x.rat / toRational(notZero(y.i)))
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat / toRational(notZero(y.bi))))
+        of Rational   || BigInteger     :   return newRational(x.rat / toRational(notZero(y.bi)))
         of Rational   || Floating       :   return newRational(x.rat / toRational(notZero(y.f)))
         of Rational   || Rational       :   return newRational(x.rat / notZero(y.rat))
 
@@ -972,7 +1008,7 @@ proc `/`*(x: Value, y: Value): Value =
         of Complex    || Complex        :   return newComplex(x.z / notZero(y.z))
         
         of Quantity   || Integer        :   return newQuantity(x.q / y.i)
-        of Quantity   || BigInteger     :   (when defined(GMP): return newQuantity(x.q / y.bi))
+        of Quantity   || BigInteger     :   return newQuantity(x.q / y.bi)
         of Quantity   || Floating       :   return newQuantity(x.q / y.f)
         of Quantity   || Rational       :   return newQuantity(x.q / y.rat)
         of Quantity   || Quantity       :   return newQuantity(x.q / y.q)
@@ -988,23 +1024,23 @@ proc `/=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerDivI(x, y.i)
-        of Integer    || BigInteger     :   (when BignumSupport: x = newInteger(toBig(x.i) div notZero(y.bi)))
-        of BigInteger || Integer        :   (when defined(GMP): divI(x.bi, notZero(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): divI(x.bi, notZero(y.bi)))
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) div notZero(y.bi))
+        of BigInteger || Integer        :   divI(x.bi, notZero(y.i))
+        of BigInteger || BigInteger     :   divI(x.bi, notZero(y.bi))
         of Integer    || Floating       :   x = newFloating(x.i / notZero(y.f))
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(x.bi / notZero(y.f)))
-        of Integer    || Rational       :   x = newInteger(toRational(x.i) div notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): x = newInteger(toRational(x.bi) div notZero(y.rat)))
+        of BigInteger || Floating       :   x = newFloating(x.bi / notZero(y.f))
+        of Integer    || Rational       :   x = newRational(x.i / notZero(y.rat))
+        of BigInteger || Rational       :   x = newRational(x.bi / notZero(y.rat))
         of Integer    || Complex        :   x = newComplex(float(x.i) / notZero(y.z))
 
-        of Floating   || Integer        :   x.f /= float(notZero(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(x.f / notZero(y.bi)))
-        of Floating   || Floating       :   x.f /= notZero(y.f)
-        of Floating   || Rational       :   x = newInteger(toRational(x.f) div notZero(y.rat))
+        of Floating   || Integer        :   x.f = x.f / (float(notZero(y.i)))
+        of Floating   || BigInteger     :   x = newFloating(x.f / notZero(y.bi))
+        of Floating   || Floating       :   x.f = x.f / (notZero(y.f))
+        of Floating   || Rational       :   x = newRational(toRational(x.f) / notZero(y.rat))
         of Floating   || Complex        :   x = newComplex(x.f / notZero(y.z))
 
         of Rational   || Integer        :   x.rat /= toRational(notZero(y.i))
-        of Rational   || BigInteger     :   (when defined(GMP): x = newRational(x.rat / toRational(notZero(y.bi))))
+        of Rational   || BigInteger     :   x = newRational(x.rat / toRational(notZero(y.bi)))
         of Rational   || Floating       :   x.rat /= toRational(notZero(y.f))
         of Rational   || Rational       :   x.rat /= notZero(y.rat)
 
@@ -1014,12 +1050,22 @@ proc `/=`*(x: var Value, y: Value) =
         of Complex    || Complex        :   x.z /= notZero(y.z)
         
         of Quantity   || Integer        :   x.q /= y.i
-        of Quantity   || BigInteger     :   (when defined(GMP): x.q /= y.bi)
+        of Quantity   || BigInteger     :   x.q /= y.bi
         of Quantity   || Floating       :   x.q /= y.f
         of Quantity   || Rational       :   x.q /= y.rat
         of Quantity   || Quantity       :   x.q /= y.q
         else:
             objectOperationOrNothing("div", DivM, inplace=true)
+
+proc floatingDiv[T, U](x: T, y: U): float =
+    ## divide two integers - at least one of them being big -
+    ## and get a floating-point number
+    when defined(WEB):
+        toFloat(x) / toFloat(y)
+    else:
+        let dividend = when T is int: newInt(x) else: x
+        let divisor = when U is int: newInt(y) else: y
+        toCDouble(newFloat(dividend) / divisor)
 
 proc `//`*(x: Value, y: Value): Value =
     ## divide (floating-point division) given values and return the result
@@ -1027,24 +1073,26 @@ proc `//`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerFDiv(x.i, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): return newInteger(x.i // notZero(y.bi)))
+        of Integer    || BigInteger     :   return newFloating(floatingDiv(toBig(x.i), notZero(y.bi)))
+        of BigInteger || Integer        :   return newFloating(floatingDiv(x.bi, toBig(notZero(y.i))))
+        of BigInteger || BigInteger     :   return newFloating(floatingDiv(x.bi, notZero(y.bi)))
         of Integer    || Floating       :   return newFloating(float(x.i) / notZero(y.f))
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(x.bi / notZero(y.f)))
+        of BigInteger || Floating       :   return newFloating(x.bi / notZero(y.f))
         of Integer    || Rational       :   return newRational(x.i / notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(x.bi / notZero(y.rat)))
+        of BigInteger || Rational       :   return newRational(x.bi / notZero(y.rat))
 
         of Floating   || Integer        :   return newFloating(x.f / float(notZero(y.i)))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(x.f / notZero(y.bi)))
+        of Floating   || BigInteger     :   return newFloating(x.f / notZero(y.bi))
         of Floating   || Floating       :   return newFloating(x.f / notZero(y.f))
         of Floating   || Rational       :   return newRational(toRational(x.f) / notZero(y.rat))
 
         of Rational   || Integer        :   return newRational(x.rat / notZero(y.i))
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat / toRational(notZero(y.bi))))
+        of Rational   || BigInteger     :   return newRational(x.rat / toRational(notZero(y.bi)))
         of Rational   || Floating       :   return newRational(x.rat / toRational(notZero(y.f)))
         of Rational   || Rational       :   return newRational(x.rat / notZero(y.rat))
         
         of Quantity   || Integer        :   return newQuantity(x.q // y.i)
-        of Quantity   || BigInteger     :   (when defined(GMP): return newQuantity(x.q // y.bi))
+        of Quantity   || BigInteger     :   return newQuantity(x.q // y.bi)
         of Quantity   || Floating       :   return newQuantity(x.q // y.f)
         of Quantity   || Rational       :   return newQuantity(x.q // y.rat)
         of Quantity   || Quantity       :   return newQuantity(x.q // y.q)
@@ -1060,24 +1108,26 @@ proc `//=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerFDivI(x, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): x = newInteger(x.i // notZero(y.bi)))
+        of Integer    || BigInteger     :   x = newFloating(floatingDiv(toBig(x.i), notZero(y.bi)))
+        of BigInteger || Integer        :   x = newFloating(floatingDiv(x.bi, toBig(notZero(y.i))))
+        of BigInteger || BigInteger     :   x = newFloating(floatingDiv(x.bi, notZero(y.bi)))
         of Integer    || Floating       :   x = newFloating(float(x.i) / notZero(y.f))
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(x.bi / notZero(y.f)))
+        of BigInteger || Floating       :   x = newFloating(x.bi / notZero(y.f))
         of Integer    || Rational       :   x = newRational(x.i / notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(x.bi / notZero(y.rat)))
+        of BigInteger || Rational       :   x = newRational(x.bi / notZero(y.rat))
 
-        of Floating   || Integer        :   x.f /= float(notZero(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(x.f / notZero(y.bi)))
-        of Floating   || Floating       :   x.f /= notZero(y.f)
+        of Floating   || Integer        :   x.f = x.f / (float(notZero(y.i)))
+        of Floating   || BigInteger     :   x = newFloating(x.f / notZero(y.bi))
+        of Floating   || Floating       :   x.f = x.f / (notZero(y.f))
         of Floating   || Rational       :   x = newRational(toRational(x.f) / notZero(y.rat))
 
         of Rational   || Integer        :   x.rat /= notZero(y.i)
-        of Rational   || BigInteger     :   (when defined(GMP): x = newRational(x.rat / toRational(notZero(y.bi))))
+        of Rational   || BigInteger     :   x = newRational(x.rat / toRational(notZero(y.bi)))
         of Rational   || Floating       :   x.rat /= toRational(notZero(y.f))
         of Rational   || Rational       :   x.rat /= notZero(y.rat)
         
         of Quantity   || Integer        :   x.q //= y.i
-        of Quantity   || BigInteger     :   (when defined(GMP): x.q //= y.bi)
+        of Quantity   || BigInteger     :   x.q //= y.bi
         of Quantity   || Floating       :   x.q //= y.f
         of Quantity   || Rational       :   x.q //= y.rat
         of Quantity   || Quantity       :   x.q //= y.q
@@ -1090,24 +1140,24 @@ proc `%`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerMod(x.i, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): return newInteger(toBig(x.i) mod notZero(y.bi)))
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi mod toBig(notZero(y.i))))
-        of BigInteger || BigInteger     :   (when defined(GMP): return newInteger(x.bi mod notZero(y.bi)))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) mod notZero(y.bi))
+        of BigInteger || Integer        :   return newInteger(x.bi mod toBig(notZero(y.i)))
+        of BigInteger || BigInteger     :   return newInteger(x.bi mod notZero(y.bi))
         of Integer    || Floating       :   return newFloating(float(x.i) mod notZero(y.f))
         of Integer    || Rational       :   return newRational(toRational(x.i) mod notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(toRational(x.bi) mod notZero(y.rat)))
+        of BigInteger || Rational       :   return newRational(toRational(x.bi) mod notZero(y.rat))
 
         of Floating   || Integer        :   return newFloating(x.f mod float(notZero(y.i)))
         of Floating   || Floating       :   return newFloating(x.f mod notZero(y.f))
         of Floating   || Rational       :   return newRational(toRational(x.f) mod notZero(y.rat))
 
         of Rational   || Integer        :   return newRational(x.rat mod toRational(notZero(y.i)))
-        of Rational   || BigInteger     :   (when defined(GMP): return newRational(x.rat mod toRational(notZero(y.bi))))
+        of Rational   || BigInteger     :   return newRational(x.rat mod toRational(notZero(y.bi)))
         of Rational   || Floating       :   return newRational(x.rat mod toRational(notZero(y.f)))
         of Rational   || Rational       :   return newRational(x.rat mod notZero(y.rat))
         
         # of Quantity   || Integer        :   return newQuantity(x.q % y.i)
-        # of Quantity   || BigInteger     :   (when BignumSupport: return newQuantity(x.q % y.bi))
+        # of Quantity   || BigInteger     :   return newQuantity(x.q % y.bi)
         # of Quantity   || Floating       :   return newQuantity(x.q % y.f)
         # of Quantity   || Rational       :   return newQuantity(x.q % y.rat)
         # of Quantity   || Quantity       :   return newQuantity(x.q % y.q)
@@ -1123,19 +1173,19 @@ proc `%=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerModI(x, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): x = newInteger(toBig(x.i) mod notZero(y.bi)))
-        of BigInteger || Integer        :   (when defined(GMP): modI(x.bi, toBig(notZero(y.i))))
-        of BigInteger || BigInteger     :   (when defined(GMP): modI(x.bi, notZero(y.bi)))
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) mod notZero(y.bi))
+        of BigInteger || Integer        :   modI(x.bi, toBig(notZero(y.i)))
+        of BigInteger || BigInteger     :   modI(x.bi, notZero(y.bi))
         of Integer    || Floating       :   x = newFloating(float(x.i) mod notZero(y.f))
         of Integer    || Rational       :   x = newRational(toRational(x.i) mod notZero(y.rat))
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(toRational(x.bi) mod notZero(y.rat)))
+        of BigInteger || Rational       :   x = newRational(toRational(x.bi) mod notZero(y.rat))
 
         of Floating   || Integer        :   x.f = x.f mod float(notZero(y.i))
         of Floating   || Floating       :   x.f = x.f mod notZero(y.f)
         of Floating   || Rational       :   x = newRational(toRational(x.f) mod notZero(y.rat))
 
         of Rational   || Integer        :   x.rat = x.rat mod toRational(notZero(y.i))
-        of Rational   || BigInteger     :   (when defined(GMP): x.rat = x.rat mod toRational(notZero(y.bi)))
+        of Rational   || BigInteger     :   x.rat = x.rat mod toRational(notZero(y.bi))
         of Rational   || Floating       :   x.rat = x.rat mod toRational(notZero(y.f))
         of Rational   || Rational       :   x.rat = x.rat mod notZero(y.rat)
         
@@ -1153,17 +1203,14 @@ proc `/%`*(x: Value, y: Value): Value =
     case pair:
         of Integer    || Integer        :   return normalIntegerDivMod(x.i, y.i)
         of Integer    || BigInteger     :   
-            when defined(GMP): 
-                let dm=divmod(x.i, notZero(y.bi))
-                return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
+            let dm=divmod(x.i, notZero(y.bi))
+            return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
         of BigInteger || Integer        :   
-            when defined(GMP): 
-                let dm=divmod(x.bi, notZero(y.i))
-                return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
+            let dm=divmod(x.bi, notZero(y.i))
+            return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
         of BigInteger || BigInteger     :   
-            when defined(GMP): 
-                let dm=divmod(x.bi, notZero(y.bi))
-                return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
+            let dm=divmod(x.bi, notZero(y.bi))
+            return newBlock(@[newInteger(dm[0]), newInteger(dm[1])])
         of Integer    || Floating       :   return newBlock(@[x/y, x%y])
         of BigInteger || Floating       :   return newBlock(@[x/y, x%y])
         of Integer    || Rational       :   return newBlock(@[x/y, x%y])
@@ -1200,14 +1247,16 @@ proc `^`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerPow(x.i, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(pow(x.bi, culong(y.i))))
+        of BigInteger || Integer        :   
+            if y.i < 0: return newFloating(pow(x.bi, float(y.i)))
+            return newInteger(pow(x.bi, culong(y.i)))
         of Integer    || Floating       :   return newFloating(pow(float(x.i), y.f))
-        of BigInteger || Floating       :   (when defined(GMP): return newFloating(pow(x.bi, y.f)))
+        of BigInteger || Floating       :   return newFloating(pow(x.bi, y.f))
         of Integer    || Rational       :   return newRational(pow(float(x.i), toFloat(y.rat)))
-        of BigInteger || Rational       :   (when defined(GMP): return newRational(pow(x.bi, toFloat(y.rat))))
+        of BigInteger || Rational       :   return newRational(pow(x.bi, toFloat(y.rat)))
 
         of Floating   || Integer        :   return newFloating(pow(x.f, float(y.i)))
-        of Floating   || BigInteger     :   (when defined(GMP): return newFloating(pow(x.f, y.bi)))
+        of Floating   || BigInteger     :   return newFloating(pow(x.f, y.bi))
         of Floating   || Floating       :   return newFloating(pow(x.f, y.f))
 
         of Rational   || Integer        :   return newRational(x.rat ^ y.i)
@@ -1234,14 +1283,16 @@ proc `^=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerPowI(x, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): powI(x.bi, culong(y.i)))
+        of BigInteger || Integer        :   
+            if y.i < 0: x = newFloating(pow(x.bi, float(y.i)))
+            else: powI(x.bi, culong(y.i))
         of Integer    || Floating       :   x = newFloating(pow(float(x.i), y.f))
-        of BigInteger || Floating       :   (when defined(GMP): x = newFloating(pow(x.bi, y.f)))
+        of BigInteger || Floating       :   x = newFloating(pow(x.bi, y.f))
         of Integer    || Rational       :   x = newRational(pow(float(x.i), toFloat(y.rat)))
-        of BigInteger || Rational       :   (when defined(GMP): x = newRational(pow(x.bi, toFloat(y.rat))))
+        of BigInteger || Rational       :   x = newRational(pow(x.bi, toFloat(y.rat)))
 
         of Floating   || Integer        :   x.f = pow(x.f, float(y.i))
-        of Floating   || BigInteger     :   (when defined(GMP): x = newFloating(pow(x.f, y.bi)))
+        of Floating   || BigInteger     :   x = newFloating(pow(x.f, y.bi))
         of Floating   || Floating       :   x.f = pow(x.f, y.f)
 
         of Rational   || Integer        :   x = newRational(x.rat ^ y.i)
@@ -1265,9 +1316,9 @@ proc `&&`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerAnd(x.i, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): return newInteger(toBig(x.i) and y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi and toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): return newInteger(x.bi and y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) and y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi and toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi and y.bi)
         of Integer    || Binary         :   return newBinary(numberToBinary(x.i) and y.n)
 
         of Binary     || Integer        :   return newBinary(x.n and numberToBinary(y.i))
@@ -1285,9 +1336,9 @@ proc `&&=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerAndI(x, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): x = newInteger(toBig(x.i) and y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): andI(x.bi, toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): andI(x.bi, y.bi))
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) and y.bi)
+        of BigInteger || Integer        :   andI(x.bi, toBig(y.i))
+        of BigInteger || BigInteger     :   andI(x.bi, y.bi)
         of Integer    || Binary         :   x = newBinary(numberToBinary(x.i) and y.n)
 
         of Binary     || Integer        :   x.n = x.n and numberToBinary(y.i)
@@ -1302,9 +1353,9 @@ proc `||`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerOr(x.i, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): return newInteger(toBig(x.i) or y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi or toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): return newInteger(x.bi or y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) or y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi or toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi or y.bi)
         of Integer    || Binary         :   return newBinary(numberToBinary(x.i) or y.n)
 
         of Binary     || Integer        :   return newBinary(x.n or numberToBinary(y.i))
@@ -1322,9 +1373,9 @@ proc `||=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerOrI(x, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): x = newInteger(toBig(x.i) or y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): orI(x.bi, toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): orI(x.bi, y.bi))
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) or y.bi)
+        of BigInteger || Integer        :   orI(x.bi, toBig(y.i))
+        of BigInteger || BigInteger     :   orI(x.bi, y.bi)
         of Integer    || Binary         :   x = newBinary(numberToBinary(x.i) or y.n)
 
         of Binary     || Integer        :   x.n = x.n or numberToBinary(y.i)
@@ -1339,9 +1390,9 @@ proc `^^`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerXor(x.i, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): return newInteger(toBig(x.i) xor y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi xor toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): return newInteger(x.bi xor y.bi))
+        of Integer    || BigInteger     :   return newInteger(toBig(x.i) xor y.bi)
+        of BigInteger || Integer        :   return newInteger(x.bi xor toBig(y.i))
+        of BigInteger || BigInteger     :   return newInteger(x.bi xor y.bi)
         of Integer    || Binary         :   return newBinary(numberToBinary(x.i) xor y.n)
 
         of Binary     || Integer        :   return newBinary(x.n xor numberToBinary(y.i))
@@ -1359,9 +1410,9 @@ proc `^^=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerXorI(x, y.i)
-        of Integer    || BigInteger     :   (when defined(GMP): x = newInteger(toBig(x.i) xor y.bi))
-        of BigInteger || Integer        :   (when defined(GMP): xorI(x.bi, toBig(y.i)))
-        of BigInteger || BigInteger     :   (when defined(GMP): xorI(x.bi, y.bi))
+        of Integer    || BigInteger     :   x = newInteger(toBig(x.i) xor y.bi)
+        of BigInteger || Integer        :   xorI(x.bi, toBig(y.i))
+        of BigInteger || BigInteger     :   xorI(x.bi, y.bi)
         of Integer    || Binary         :   x = newBinary(numberToBinary(x.i) xor y.n)
 
         of Binary     || Integer        :   x.n = x.n xor numberToBinary(y.i)
@@ -1376,7 +1427,7 @@ proc `!!`*(x: Value): Value =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: return normalIntegerNot(x.i)
-            else: (when defined(GMP): return newInteger(not x.bi))
+            else: return newInteger(not x.bi)
         of Binary: return newBinary(not x.n)
         else:
             return invalidOperation("not")
@@ -1390,10 +1441,14 @@ proc `!!=`*(x: var Value) =
     case x.kind:
         of Integer:
             if x.iKind==NormalInteger: normalIntegerNotI(x)
-            else: (when defined(GMP): notI(x.bi))
+            else: notI(x.bi)
         of Binary: x.n = not x.n
         else:
             discard invalidOperation("not")
+
+template nonNegativeShift(op: string, y: Value) =
+    if unlikely(y.i < 0):
+        Error_InvalidValue(op, "", Dumper(y), "a non-negative :integer")
 
 proc `<<`*(x: Value, y: Value): Value =
     ## perform binary left-shift between given values and return the result
@@ -1401,7 +1456,7 @@ proc `<<`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerShl(x.i, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi shl culong(y.i)))
+        of BigInteger || Integer        :   nonNegativeShift("shl", y); return newInteger(x.bi shl culong(y.i))
         else:
             return invalidOperation("shl")
 
@@ -1414,7 +1469,7 @@ proc `<<=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerShlI(x, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): shlI(x.bi, culong(y.i)))
+        of BigInteger || Integer        :   nonNegativeShift("shl", y); shlI(x.bi, culong(y.i))
         else:
             discard invalidOperation("shl")
     
@@ -1424,7 +1479,7 @@ proc `>>`*(x: Value, y: Value): Value =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   return normalIntegerShr(x.i, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): return newInteger(x.bi shr culong(y.i)))
+        of BigInteger || Integer        :   nonNegativeShift("shr", y); return newInteger(x.bi shr culong(y.i))
         else:
             return invalidOperation("shr")
 
@@ -1437,6 +1492,6 @@ proc `>>=`*(x: var Value, y: Value) =
     let pair = getValuePair()
     case pair:
         of Integer    || Integer        :   normalIntegerShrI(x, y.i)
-        of BigInteger || Integer        :   (when defined(GMP): shrI(x.bi, culong(y.i)))
+        of BigInteger || Integer        :   nonNegativeShift("shr", y); shrI(x.bi, culong(y.i))
         else:
             discard invalidOperation("shl")

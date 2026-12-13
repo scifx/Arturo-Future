@@ -1,0 +1,248 @@
+3rd-party:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/extras/**
+
+ast:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/ast.nim
+
+bundler:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/bundle/generator.nim
+      - src/vm/bundle/resources.nim
+
+bytecode:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/bytecode.nim
+      - src/vm/opcodes.nim
+
+ci:
+  - changed-files:
+    - any-glob-to-any-file:
+      - .github/workflows/ci.yml
+
+command line:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/arturo.nim
+
+documentation:
+  - changed-files:
+    - any-glob-to-any-file:
+      - examples/projecteuler/*
+      - examples/rosetta/*
+      - docs/**
+
+error handling:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/errors.nim
+
+evaluator:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/eval.nim
+
+execution:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/exec.nim
+
+freebsd:
+  - changed-files:
+    - any-glob-to-any-file:
+      - .github/workflows/freebsd.yml
+
+helpers:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/helpers/*
+
+installer:
+  - changed-files:
+    - any-glob-to-any-file:
+      - build.nims
+      - src/scripts/update.art
+
+library:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/**
+
+"→ Arithmetic":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Arithmetic.nim
+"→ Bitwise":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Bitwise.nim
+"→ Collections":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Collections.nim
+"→ Colors":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Colors.nim
+"→ Comparison":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Comparison.nim
+"→ Converters":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Converters.nim
+"→ Core":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Core.nim
+"→ Crypto":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Crypto.nim
+"→ Databases":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Databases.nim
+"→ Dates":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Dates.nim
+"→ Exceptions":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Exceptions.nim
+"→ Files":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Files.nim
+"→ Io":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Io.nim
+"→ Iterators":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Iterators.nim
+"→ Logic":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Logic.nim
+"→ Messaging":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Messaging.nim
+"→ Net":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Net.nim
+"→ Numbers":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Numbers.nim
+"→ Paths":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Paths.nim
+"→ Quantities":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Quantities.nim
+"→ Reflection":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Reflection.nim
+"→ Sets":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Sets.nim
+"→ Statistics":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Statistics.nim
+"→ Strings":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Strings.nim
+"→ System":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/System.nim
+"→ Types":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Types.nim
+"→ Ui":
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/library/Ui.nim
+
+package manager:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/packager.nim
+
+parser:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/parse.nim
+
+repl:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/scripts/console.art
+      - src/helpers/repl.nim
+      - src/extras/linenoise.nim
+
+rosetta code:
+  - changed-files:
+    - any-glob-to-any-file:
+      - examples/rosetta/*
+
+ui:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/extras/libclipboard/*
+      - src/extras/menubar/*
+      - src/extras/pfd/*
+      - src/extras/webview/*
+      - src/extras/window/*
+      - src/extras/libclipboard.nim
+      - src/extras/menubar.nim
+      - src/extras/pfd.nim
+      - src/extras/webview.nim
+      - src/extras/window.nim
+      - src/helpers/clipboard.nim
+      - src/helpers/dialogs.nim
+      - src/helpers/webviews.js
+      - src/helpers/webviews.nim
+      - src/helpers/windows.nim
+      - src/library/Ui.nim
+
+unit-test:
+  - changed-files:
+    - any-glob-to-any-file:
+      - tests/errors/**
+      - tests/unittests/**
+      - tests/web/*
+
+values:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/values/*
+      - src/vm/values/custom/**
+
+vm:
+  - changed-files:
+    - any-glob-to-any-file:
+      - src/vm/*
+
+workflows:
+  - changed-files:
+    - any-glob-to-any-file:
+      - .github/workflows/*

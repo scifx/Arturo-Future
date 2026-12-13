@@ -92,7 +92,7 @@ proc ensureEnvironmentPrototype*(): Prototype =
             newOrderedTable[string, Value](),
             VNULL
         )
-        setType(EnvironmentTypeName, environmentPrototype)
+        setType(0, EnvironmentTypeName, environmentPrototype)
 
     result = environmentPrototype
 

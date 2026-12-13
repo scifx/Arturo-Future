@@ -1,18 +1,18 @@
 John
 Doe
 
-══╡ Index Error ╞═════════════════════════════════════════════════════════════════════════════════════════ <script> ══
+══╡ Index Error ╞═══════════════════════════════════════════════════ <script> ══
 
   Cannot resolve requested index
 
-  Key not found: 
+  Key not found:
       country
   
   For value:
       [ :dictionary
-              name     :        John :string
-              surname  :        Doe :string
-              age      :        34 :integer
+          name    : John :string
+          surname : Doe :string
+          age     : 34 :integer
       ]
 
   ┃ File: tests/errors/runtime.KeyNotFound.art
@@ -26,3 +26,4 @@ Doe
   Hint: Perhaps you meant... surname ?
                        or... age ?
                        or... name ?
+

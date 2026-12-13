@@ -14,11 +14,10 @@
 # Libraries
 #=======================================
 
-when not defined(WEB):
-    import httpcore, strutils, tables, times
+import httpcore, strutils, tables, times
 
-    import vm/values/value
-    import vm/values/types
+import vm/values/value
+import vm/values/types
 
 #=======================================
 # Methods
